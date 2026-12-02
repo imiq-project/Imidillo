@@ -8,6 +8,7 @@ Usage:
     python dump_backup.py                       # production
     python dump_backup.py --staging             # local staging (for parity tests)
     python dump_backup.py --tag pre-cutover     # adds a tag into the filename
+    python dump_backup.py --tag weekly --keep 8 # ... and keep only the 8 newest "weekly" dumps
 """
 
 from __future__ import annotations
@@ -32,6 +33,10 @@ def main() -> None:
                         help="Dump NEO4J_STAGING_* instead of NEO4J_* (production).")
     parser.add_argument("--tag", default="",
                         help="Optional tag inserted into filename (e.g. 'pre-cutover').")
+    parser.add_argument("--keep", type=int, default=0,
+                        help="After a successful dump, delete all but the newest N dumps "
+                             "that carry the same --tag (0 = keep everything). For "
+                             "scheduled runs; dumps with other tags are never touched.")
     args = parser.parse_args()
 
     load_dotenv(ROOT / ".env")
@@ -107,6 +112,32 @@ def main() -> None:
     print(f"  wrote {nodes_path.name}")
     print(f"  wrote {rels_path.name}")
     print(f"  wrote {counts_path.name}")
+
+    if args.keep > 0:
+        for name in prune_old_dumps(BACKUP_DIR, args.tag, args.keep):
+            print(f"  removed old dump file {name}")
+
+
+def prune_old_dumps(backup_dir: Path, tag: str, keep: int) -> list:
+    """Delete all but the newest `keep` dumps with exactly this tag. A dump is
+    the three files nodes/relationships/counts sharing one timestamp; the
+    timestamp in the name (UTC, sortable) decides what is newest. Returns the
+    names of the files removed."""
+    marker = f"_{tag}_" if tag else "_"
+    stamps = set()
+    for path in backup_dir.glob(f"counts{marker}*.json"):
+        stamp = path.stem[len("counts" + marker):]
+        # an untagged dump's stamp is the bare timestamp: skip tagged ones
+        if tag or stamp[:4].isdigit() and "_" not in stamp:
+            stamps.add(stamp)
+    removed = []
+    for stamp in sorted(stamps, reverse=True)[keep:]:
+        for kind in ("nodes", "relationships", "counts"):
+            path = backup_dir / f"{kind}{marker}{stamp}.json"
+            if path.exists():
+                path.unlink()
+                removed.append(path.name)
+    return removed
 
 
 if __name__ == "__main__":

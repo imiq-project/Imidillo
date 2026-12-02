@@ -99,6 +99,9 @@ Dashbot_old.zip
 # Cached TTS clips (acknowledgment phrases; regenerated on demand)
 voice_cache/
 
+# Snapshot of live chat sessions (conversation text; never checked in)
+session_store/
+
 # =============================================================================
 # Neo4j backups (point-in-time DB snapshots; regenerable, not checked in)
 # =============================================================================

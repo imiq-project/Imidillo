@@ -32,7 +32,10 @@ USER app
 # Production: single worker — session tokens, conversation histories, the rate
 # limiter, and the semantic cache all live in per-process memory (api.py), so
 # multiple workers randomly 404 on /chat ("unknown session_id"). Do not raise
-# --workers without moving that state to a shared store (e.g. Redis).
+# --workers without moving that state to a shared store (e.g. Redis). The
+# session snapshot file (session_store/, see services/session_store.py) carries
+# open conversations across a restart of this one worker; it is not a shared
+# store.
 # uvloop + httptools when available; fall back to the default asyncio loop
 # so the container still boots either way.
 CMD ["sh", "-c", "if python -c 'import uvloop' 2>/dev/null; then exec uvicorn api:app --host 0.0.0.0 --port 5000 --workers 1 --loop uvloop --http httptools; else exec uvicorn api:app --host 0.0.0.0 --port 5000 --workers 1; fi"]

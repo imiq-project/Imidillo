@@ -1,0 +1,14 @@
+# Weekly Neo4j graph dump: Sundays 03:30, when nobody is asking the bot.
+# Enable with: sudo systemctl enable --now dashbot-backup.timer
+
+[Unit]
+Description=Dashbot Neo4j graph dump - weekly, Sunday 03:30
+
+[Timer]
+# Verify once on the box:  systemd-analyze calendar 'Sun *-*-* 03:30:00'
+OnCalendar=Sun *-*-* 03:30:00
+# If the box was off at that time, run on next boot instead of skipping a week.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

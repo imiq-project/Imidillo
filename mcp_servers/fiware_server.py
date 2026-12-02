@@ -39,7 +39,7 @@ mcp = FastMCP("fiware-sensors", instructions=(
 # Neo4j — kept out of this server to avoid confusion.
 # ---------------------------------------------------------------------------
 from mcp_servers._sensor_types import REALTIME_TYPES
-from mcp_servers._traffic_helpers import summarize_traffic_entity, haversine_m
+from mcp_servers._traffic_helpers import summarize_traffic_entity, haversine_m, street_label
 _REALTIME_TYPES_SORTED = sorted(REALTIME_TYPES)
 
 # ---------------------------------------------------------------------------
@@ -360,18 +360,76 @@ def get_air_quality(limit: int = 10) -> str:
     return json.dumps(result, indent=2, default=str)
 
 
-@mcp.tool()
-def get_traffic_flow(latitude: float, longitude: float, radius: int = 300) -> str:
-    """Get road congestion AROUND a point from the Magdeburg FIWARE traffic sensors.
+def _traffic_slowdown(summ: dict) -> dict:
+    return {
+        "street": street_label(summ.get("segment")),
+        "congestion": summ.get("congestion"),
+        "live_speed_kmh": summ.get("live_speed_kmh"),
+        "speed_limit_kmh": summ.get("speed_limit_kmh"),
+        "speed_ratio": summ.get("speed_ratio"),
+    }
 
-    Checks EVERY Traffic segment that currently reports a live `avgSpeed`
-    within `radius` metres — not just the single nearest sensor, which may sit
-    on a side road or report no speed at all. Aggregates to an overall
-    `congestion` verdict plus a `nearby_slowdowns` list naming the slow
-    street(s). When no live segment in range reports a slowdown,
-    congestion='clear' (basis='no_slowdowns_reported'). Never fabricates a
-    specific speed or delay number.
+
+def _traffic_city_overview(entities: list) -> str:
+    """How traffic is across Magdeburg: every street that reports a live speed
+    right now, with the crawling and the slow ones named."""
+    summaries = [summarize_traffic_entity(e) for e in entities if isinstance(e, dict)]
+    summaries = [s for s in summaries if s.get("speed_ratio") is not None]
+    by_ratio = sorted(summaries, key=lambda s: s["speed_ratio"])
+    crawling = [_traffic_slowdown(s) for s in by_ratio if s["congestion"] == "heavy"]
+    slow = [_traffic_slowdown(s) for s in by_ratio if s["congestion"] == "moderate"]
+    if not summaries:
+        verdict = "no_live_data"
+        note = ("No street reports a live speed right now — say that live traffic data "
+                "isn't available at the moment, not that traffic is clear.")
+    elif crawling:
+        verdict = "slow_in_places"
+        note = (f"{len(crawling)} of {len(summaries)} monitored streets are crawling right now. "
+                "Name the worst two or three; the rest of the monitored streets are moving.")
+    elif slow:
+        verdict = "mostly_flowing"
+        note = ("No monitored street is crawling; a few are slower than usual. Say traffic is "
+                "moving, and name at most one or two of the slower streets.")
+    else:
+        verdict = "flowing"
+        note = "All monitored streets are moving normally — say so plainly."
+    return json.dumps({
+        "success": True, "found": bool(summaries), "source": "fiware", "scope": "city",
+        "congestion": verdict,
+        "monitored_streets_live": len(summaries),
+        "crawling": crawling[:8],
+        "slower_than_usual": slow[:8],
+        "note": note,
+    }, indent=2, ensure_ascii=False)
+
+
+@mcp.tool()
+def get_traffic_flow(latitude: float | None = None, longitude: float | None = None,
+                     radius: int = 300) -> str:
+    """Live road traffic from the Magdeburg FIWARE traffic sensors.
+
+    * WITHOUT coordinates: the whole city — "how's traffic right now?". Returns
+      how many monitored streets report a live speed and which of them are
+      `crawling` or `slower_than_usual`, by street name.
+    * WITH latitude/longitude: congestion AROUND that point. Checks every
+      Traffic segment with a live speed within `radius` metres and returns an
+      overall `congestion` verdict plus `nearby_slowdowns` naming the slow
+      street(s); congestion='clear' when none in range reports a slowdown.
+
+    This is the tool for ANY traffic question — a plain query of the Traffic
+    entities returns mostly segments without a live speed. Never fabricates a
+    speed or delay number.
     """
+    if latitude is None or longitude is None:
+        try:
+            res = _client.query_entities(entity_type="Traffic", q="avgSpeed>0", limit=200)
+        except Exception as e:
+            return json.dumps({"success": False, "error": "fiware_unavailable", "detail": str(e)})
+        if not isinstance(res, dict) or not res.get("success"):
+            return json.dumps({"success": False, "error": "fiware_unavailable",
+                               "detail": "The traffic feed did not answer."})
+        return _traffic_city_overview(res.get("entities", []))
+
     try:
         lat_f, lon_f = float(latitude), float(longitude)
     except (TypeError, ValueError):
@@ -417,13 +475,7 @@ def get_traffic_flow(latitude: float, longitude: float, radius: int = 300) -> st
         elif cong == "moderate" and worst != "heavy":
             worst = "moderate"
         if cong in ("heavy", "moderate"):
-            slowdowns.append({
-                "street": str(summ.get("segment", "")).split(":", 1)[-1],
-                "congestion": cong,
-                "live_speed_kmh": summ.get("live_speed_kmh"),
-                "speed_limit_kmh": summ.get("speed_limit_kmh"),
-                "speed_ratio": summ.get("speed_ratio"),
-            })
+            slowdowns.append(_traffic_slowdown(summ))
     slowdowns.sort(key=lambda s: s["speed_ratio"] if s.get("speed_ratio") is not None else 9)
 
     note = ("No slowdown reported within this area — present as clear / no delays."
@@ -437,7 +489,7 @@ def get_traffic_flow(latitude: float, longitude: float, radius: int = 300) -> st
         "live_segments_in_radius": len(near),
         "nearby_slowdowns": slowdowns,
         "note": note,
-    }, indent=2)
+    }, indent=2, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------

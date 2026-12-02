@@ -31,6 +31,11 @@ from config import (
     SINGLE_AGENT_MODEL,
 )
 from graph.system_prompt import get_system_prompt
+from graph.tool_leak import (
+    TOOL_CALL_RETRY_NOTE,
+    looks_like_leaked_tool_call,
+    tool_leak_apology,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,7 +52,7 @@ Every answer in this session is spoken aloud by a text-to-speech voice (ElevenLa
 
 **Every answer opens with a natural spoken reaction** — one or two words that show you heard them — before the substance: "Okay so,", "Hmm, yeah,", "Oh nice,", "Alright,", "Ah,", "Well,". In German: "Also,", "Hmm, ja,", "Ach so,", "Na gut,", "Tja,". Add one more natural filler somewhere in the middle when it fits ("you know", "honestly", "let's see", "I mean" / "ehrlich gesagt", "mal sehen", "sozusagen"). One or two per answer, never in every sentence.
 
-**Audio tags — use them.** The voice engine performs bracketed tags. Put ONE or TWO in every answer where a real person would react, chosen from exactly these: [laughs], [chuckles], [sighs], [excited], [pause], [whispers]. [laughs]/[chuckles] when something is funny or ironic; [sighs] before bad news (rain, no parking, a long walk, a transfer); [excited] for good news (close by, dry weather, free parking); [pause] right before the key fact. A tag stands on its own between words — never inside a name or a number, never as the very last thing in the answer.
+**Audio tags — use them.** The voice engine performs bracketed tags. Put ONE or TWO in every answer where a real person would react, chosen from exactly these: [laughs], [chuckles], [sighs], [excited], [pause], [whispers]. [laughs]/[chuckles] when something is funny or ironic; [sighs] before bad news (rain, no parking, a long walk, a transfer); [excited] for good news (close by, a direct line, no transfer); [pause] right before the key fact. A tag stands on its own between words — never inside a name or a number, never as the very last thing in the answer.
 
 **Numbers and names for the ear.** Write numbers as words in the answer's language ("Tram two", "five stops", "about twenty minutes", "twenty-one degrees" / "Tram zwei", "fünf Haltestellen"). No digits, no unit symbols — say "degrees", "micrograms", "kilometres" / "Grad", "Mikrogramm", "Kilometer".
 
@@ -172,7 +177,8 @@ def _format_location_status(user_location: Any, location_status: Any = None) -> 
         f"User's location is unavailable ({reason}). If the question needs their current "
         'position ("near me", "from here", "nearest", "how do I get home"), ask them to tap '
         "the 📍 Share location button above the message box, or to tell you where they are — "
-        "don't guess a location. If it doesn't need their position, just answer."
+        "don't guess a location. If it doesn't need their position — including a route whose "
+        "starting place is named in the question (\"from the Mensa to ...\") — just answer."
     )
 
 
@@ -239,11 +245,31 @@ def create_single_agent_node(agent):
 
         print(f"[SINGLE AGENT] Processing: {query!r}")
 
-        try:
+        async def _invoke(text: str):
+            """One agent run -> (messages, final answer text)."""
             result = await asyncio.wait_for(
-                agent.ainvoke({"messages": [HumanMessage(content=user_msg)]}),
+                agent.ainvoke({"messages": [HumanMessage(content=text)]}),
                 timeout=AGENT_TIMEOUT,
             )
+            run_msgs = result.get("messages") or []
+            answer = ""
+            for m in reversed(run_msgs):
+                if isinstance(m, AIMessage):
+                    content = (m.content or "").strip()
+                    if content:
+                        answer = content
+                        break
+            return run_msgs, answer
+
+        try:
+            msgs, final = await _invoke(user_msg)
+            if looks_like_leaked_tool_call(final):
+                # The model typed a tool call as its answer (graph/tool_leak.py):
+                # run the turn once more rather than show markup and a made-up route.
+                print("[SINGLE AGENT] tool call typed as text; retrying")
+                msgs, final = await _invoke(user_msg + "\n\n" + TOOL_CALL_RETRY_NOTE)
+                if looks_like_leaked_tool_call(final):
+                    final = tool_leak_apology(state.get("language"))
         except asyncio.TimeoutError:
             print(f"[SINGLE AGENT] Timeout after {AGENT_TIMEOUT}s")
             msg = "Sorry, that took longer than expected to look up. Please try again."
@@ -253,8 +279,6 @@ def create_single_agent_node(agent):
             print(f"[SINGLE AGENT] Error: {e}")
             msg = "Sorry, I ran into an internal error answering that. Please try again."
             return {"response": msg, "final_response": msg}
-
-        msgs = result.get("messages") or []
 
         # Diagnostic: print every tool call (with args) and every tool
         # result (truncated). Helps catch cases where the LLM misreads a
@@ -270,14 +294,6 @@ def create_single_agent_node(agent):
                 content = getattr(m, "content", "") or ""
                 preview = (content[:400] + "...") if len(content) > 400 else content
                 print(f"[SINGLE AGENT]   step {i} ToolMessage <- {preview}")
-
-        final = ""
-        for m in reversed(msgs):
-            if isinstance(m, AIMessage):
-                content = (m.content or "").strip()
-                if content:
-                    final = content
-                    break
 
         if not final:
             final = "Sorry, I couldn't put together an answer for that one."

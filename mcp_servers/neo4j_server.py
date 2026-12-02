@@ -4,10 +4,14 @@ Exposes raw Cypher execution, schema introspection, and search tools
 so that a ReAct agent can autonomously query the campus graph database.
 """
 
+import heapq
 import json
+import math
 import re
 import sys
 import os
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -18,11 +22,17 @@ from config import (
     NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, NEO4J_DATABASE,
 )
 from mcp_servers._place_resolver import (
+    _MIN_SIMILARITY,
+    _STRONG_SIMILARITY,
+    _lucene_escape,
+    _norm_text,
     decide_place,
     is_self_reference,
+    name_similarity,
     need_user_location,
     resolve_place_candidates,
 )
+from mcp_servers._traffic_helpers import haversine_m
 from mcp_servers._geocode import (
     geocode_fallback_candidates,
     looks_like_street_address,
@@ -114,10 +124,34 @@ _BUILDING_CTX_TAIL = """
            collect(DISTINCT stop.name) AS stops
 """
 
+# No LIMIT 1: a campus building can exist as TWO nodes carrying the same
+# "Building NN" alias (the hand-curated one and one merged from OSM). Building
+# 30, the library, is such a pair, and its opening hours sit on the node this
+# lookup did not return — so "library hours" answered "not available".
 _BUILDING_BY_NUMBER = (
     "MATCH (b:Building) WHERE ANY(a IN coalesce(b.aliases,[]) WHERE toLower(a) = $alias) "
-    "WITH b LIMIT 1 " + _BUILDING_CTX_TAIL
+    "WITH b LIMIT 4 " + _BUILDING_CTX_TAIL
 )
+
+
+def _merge_building_twins(primary: dict, others: list) -> dict:
+    """Fill what `primary` lacks (opening hours, departments, street, stop,
+    neighbours) from the other node(s) describing the same campus building."""
+    out = dict(primary)
+    for o in others:
+        for field in ("opening_hours", "departments", "what"):
+            if out.get(field) in (None, "", []) and o.get(field) not in (None, "", []):
+                out[field] = o[field]
+        for field in ("streets", "stops", "adj_raw"):
+            have = list(out.get(field) or [])
+            have += [x for x in (o.get(field) or []) if x not in have]
+            out[field] = have
+    return out
+
+
+def _richest_first(rows: list) -> list:
+    """The hand-described node first: most aliases, then the longest description."""
+    return sorted(rows, key=lambda r: (-len(r.get("aliases") or []), -len(r.get("what") or "")))
 
 _BUILDING_BY_KEYWORD = (
     "MATCH (b:Building) "
@@ -158,12 +192,24 @@ def get_building(query: str) -> str:
         return json.dumps({"found": False, "error": "empty query"})
     num = _extract_building_number(q)
     if num is not None:
-        rows = _run_read(_BUILDING_BY_NUMBER, {"alias": f"building {num:02d}"}, timeout=6.0)
+        rows = _richest_first(_run_read(_BUILDING_BY_NUMBER, {"alias": f"building {num:02d}"},
+                                        timeout=6.0))
+        if not rows:
+            return json.dumps({"found": False, "query": query})
+        r = _merge_building_twins(rows[0], rows[1:])
     else:
         rows = _run_read(_BUILDING_BY_KEYWORD, {"q": q.lower()}, timeout=6.0)
-    if not rows:
-        return json.dumps({"found": False, "query": query})
-    r = rows[0]
+        if not rows:
+            return json.dumps({"found": False, "query": query})
+        r = rows[0]
+        alias = next((a for a in (r.get("aliases") or [])
+                      if str(a).lower().startswith("building ")), None)
+        if alias:
+            try:
+                twins = _run_read(_BUILDING_BY_NUMBER, {"alias": str(alias).lower()}, timeout=6.0)
+            except Exception:
+                twins = []
+            r = _merge_building_twins(r, [t for t in twins if t.get("name") != r.get("name")])
     adj = [x for x in (r.get("adj_raw") or []) if x and x.get("n") and x.get("n") != r.get("name")]
     adj.sort(key=lambda x: x["d"] if x.get("d") is not None else 9e9)
     streets = [s for s in (r.get("streets") or []) if s]
@@ -643,6 +689,182 @@ _TRANSIT_SHORTEST_Q = """
 """
 
 
+# ---------------------------------------------------------------------------
+# In-memory path search. The three Cypher strategies below explore variable-
+# length NEXT_STOP paths in the database; between hub stops the one-transfer
+# query runs 5-12 s and regularly hits its transaction timeout (Hauptbahnhof ->
+# Universitätsbibliothek: 12 s, then the fallback). The whole network is small
+# (about 300 stops), so it is loaded once and searched here in milliseconds:
+# Dijkstra over (stop, line) with the cost the strategies always aimed for —
+# stops ridden + _TRANSFER_PENALTY per change of line. The Cypher strategies
+# stay as the fallback when the network cannot be loaded.
+# ---------------------------------------------------------------------------
+_TRANSFER_PENALTY = 10
+_NET_TTL_S = 600.0
+_NET_EDGES_Q = """
+    MATCH (a:Stop)-[r:NEXT_STOP]->(b:Stop)
+    WHERE r.line IS NOT NULL
+    RETURN a.name AS a, b.name AS b, r.line AS line, r.direction AS direction
+"""
+_NET_STOPS_Q = """
+    MATCH (s:Stop) WHERE s.latitude IS NOT NULL AND s.longitude IS NOT NULL
+    RETURN s.name AS name, s.latitude AS lat, s.longitude AS lon,
+           size(coalesce(s.lines, [])) AS n_lines
+"""
+_net_lock = threading.Lock()
+_net_cache: dict = {"at": 0.0, "adj": None, "canon": {}, "served": set()}
+
+
+def _stop_groups(stop_rows: list) -> dict:
+    """{stop name: name of the group's main stop} for stops the graph stores
+    more than once (one node per line that spells the name its own way:
+    "Flora-Park" / "Florapark", four spellings of the Reform stop). In the
+    path search such a group is ONE stop — otherwise a change between two lines
+    at the same kerb is invisible, because the lines hang on different nodes.
+    The main stop is the member with the most lines."""
+    rows = list(stop_rows)
+    parent = {r["name"]: r["name"] for r in rows}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for i, a in enumerate(rows):
+        for b in rows[i + 1:]:
+            if abs(a["lat"] - b["lat"]) > 0.0005 or abs(a["lon"] - b["lon"]) > 0.0008:
+                continue
+            if (haversine_m(a["lat"], a["lon"], b["lat"], b["lon"]) <= _SAME_STOP_RADIUS_M
+                    and _same_stop_names(a["name"], b["name"])):
+                parent[find(a["name"])] = find(b["name"])
+    members: dict = {}
+    for r in rows:
+        members.setdefault(find(r["name"]), []).append(r)
+    canon = {}
+    for grp in members.values():
+        if len(grp) > 1:
+            # most lines; then the spelled-out name ("Adolf-Jentzen-Straße"
+            # before "A.-Jentzen-Straße"); then the shorter one
+            main = min(grp, key=lambda r: (-r["n_lines"], r["name"].count("."), len(r["name"]), r["name"]))["name"]
+            for r in grp:
+                canon[r["name"]] = main
+    return canon
+
+
+def _transit_net() -> dict | None:
+    """{stop: [(next_stop, line, direction), ...]} for the whole network,
+    cached for _NET_TTL_S. None when it cannot be loaded."""
+    now = time.monotonic()
+    with _net_lock:
+        if _net_cache["adj"] is not None and now - _net_cache["at"] < _NET_TTL_S:
+            return _net_cache["adj"]
+    try:
+        rows = _run_read(_NET_EDGES_Q, timeout=15.0)
+    except Exception as e:
+        print(f"[TRANSIT] network load failed ({type(e).__name__})", file=sys.stderr)
+        with _net_lock:
+            return _net_cache["adj"]          # a stale network beats none
+    try:
+        canon = _stop_groups(_run_read(_NET_STOPS_Q, timeout=15.0))
+    except Exception:
+        canon = {}
+    seen: dict = {}
+    for r in rows:
+        a, b = canon.get(r["a"], r["a"]), canon.get(r["b"], r["b"])
+        if a != b:
+            seen.setdefault(a, set()).add((b, r["line"], r.get("direction")))
+    adj = {a: sorted(edges, key=lambda e: (e[1], e[0], str(e[2])))   # deterministic tie-breaks
+           for a, edges in seen.items()}
+    if not adj:
+        return None
+    with _net_lock:
+        _net_cache["adj"], _net_cache["canon"], _net_cache["at"] = adj, canon, now
+        _net_cache["served"] = set(adj) | {e[0] for edges in adj.values() for e in edges}
+    return adj
+
+
+def _served_stop(endpoint: dict) -> None:
+    """A stop that no line serves (a stop whose only line was withdrawn) is
+    not a place to board or get off: replace the endpoint's stop with the
+    nearest served one. No-op when the network is unavailable."""
+    if not _transit_net():
+        return
+    ns = endpoint.get("nearest_stop") or {}
+    name = ns.get("name")
+    canon = _net_cache.get("canon") or {}
+    if not name or canon.get(name, name) in _net_cache["served"]:
+        return
+    lat = ns.get("lat") if ns.get("lat") is not None else endpoint.get("lat")
+    lon = ns.get("lon") if ns.get("lon") is not None else endpoint.get("lon")
+    if lat is None or lon is None:
+        return
+    try:
+        rows = _run_read(_NEAREST_STOP_Q, {"lat": lat, "lon": lon}, timeout=8.0)
+    except Exception:
+        return
+    if rows:
+        r = rows[0]
+        endpoint["nearest_stop"] = {"name": r["stop_name"], "lat": r["stop_lat"], "lon": r["stop_lon"],
+                                    "walk_m": (ns.get("walk_m") or 0) + (r["walk_m"] or 0)}
+
+
+def _best_path_in_memory(origins: list, targets: list) -> dict | None:
+    """Cheapest ride from any of `origins` to any of `targets`:
+    {"stops", "lines", "directions", "len"} or None (no network / no path)."""
+    adj = _transit_net()
+    if not adj:
+        return None
+    canon = _net_cache.get("canon") or {}
+    origins = list(dict.fromkeys(canon.get(o, o) for o in origins))
+    goal = {canon.get(t, t) for t in targets}
+    best: dict = {}
+    prev: dict = {}
+    heap: list = []
+    counter = 0
+    for o in origins:
+        best[(o, None)] = 0
+        heap.append((0, counter, o, None))
+        counter += 1
+    heapq.heapify(heap)
+    end = None
+    while heap:
+        cost, _, stop, line = heapq.heappop(heap)
+        if cost > best.get((stop, line), float("inf")):
+            continue
+        if stop in goal and line is not None:
+            end = (stop, line)
+            break
+        for nxt, ln, direction in adj.get(stop, ()):
+            ncost = cost + 1 + (_TRANSFER_PENALTY if line is not None and ln != line else 0)
+            key = (nxt, ln)
+            if ncost < best.get(key, float("inf")):
+                best[key] = ncost
+                prev[key] = ((stop, line), direction)
+                counter += 1
+                heapq.heappush(heap, (ncost, counter, nxt, ln))
+    if end is None:
+        return None
+    stops, lines, directions = [end[0]], [], []
+    node = end
+    while node in prev:
+        parent, direction = prev[node]
+        lines.append(node[1])
+        directions.append(direction)
+        stops.append(parent[0])
+        node = parent
+    stops.reverse()
+    lines.reverse()
+    directions.reverse()
+    return {"stops": stops, "lines": lines, "directions": directions, "len": len(stops)}
+
+
+def _terminal_of(direction) -> str | None:
+    """'Origin → Terminal' -> 'Terminal'."""
+    parts = str(direction or "").split("→")
+    return parts[1].strip() if len(parts) == 2 and parts[1].strip() else None
+
+
 def _try_read(cypher: str, params: dict, timeout: float) -> list:
     """_run_read that treats a per-strategy failure (most commonly the Neo4j
     transaction timeout on a pathological transfer expansion) as 'no rows' so
@@ -738,8 +960,232 @@ def _relabel_min_transfers(stops: list) -> list | None:
     return labels
 
 
+# ---------------------------------------------------------------------------
+# One stop, two names. The graph holds some stops twice: "Magdeburg Opernhaus"
+# (six tram lines + Bus 73) and "Magdeburg Universitätsplatz/Opernhaus" (Bus 73
+# only) sit one metre apart. A question about "Universitätsplatz" matched only
+# the second, so the answer was "no tram stops there", and a route from it
+# could only take the bus. Stops within a few metres that share a name word
+# are treated as ONE boarding place.
+# ---------------------------------------------------------------------------
+_SAME_STOP_RADIUS_M = 30.0
+_STOP_GENERIC_WORDS = frozenset({
+    "magdeburg", "magdeburger", "strasse", "platz", "allee", "chaussee",
+    "schule", "bahnhof", "haltestelle",
+})
+
+_STOP_SIBLINGS_Q = """
+    MATCH (a:Stop {name: $name}), (b:Stop)
+    WHERE b.name <> a.name
+      AND point.distance(point({latitude: a.latitude, longitude: a.longitude}),
+                         point({latitude: b.latitude, longitude: b.longitude})) <= $radius
+    RETURN b.name AS name, b.lines AS lines, b.latitude AS lat, b.longitude AS lon
+"""
+
+
+def _stop_words(name: str) -> set:
+    return {t for t in _norm_text(name).split()
+            if len(t) >= 5 and t not in _STOP_GENERIC_WORDS}
+
+
+def _same_stop_names(a: str, b: str) -> bool:
+    """Two co-located Stop nodes are the same stop when their names share a
+    distinctive word, or are the same name written differently
+    ("Flora-Park" / "Florapark")."""
+    if _stop_words(a) & _stop_words(b):
+        return True
+    squash = lambda n: "".join(t for t in _norm_text(n).split() if t != "magdeburg")
+    return bool(squash(a)) and squash(a) == squash(b)
+
+
+def _stop_siblings(stop_name: str) -> list:
+    """Other Stop nodes that are the same physical stop as `stop_name`
+    ([{name, lines, lat, lon}]). Best-effort: [] on any failure."""
+    try:
+        rows = _run_read(_STOP_SIBLINGS_Q,
+                         {"name": stop_name, "radius": _SAME_STOP_RADIUS_M}, timeout=6.0)
+    except Exception:
+        return []
+    return [dict(r) for r in rows if _same_stop_names(stop_name, r.get("name") or "")]
+
+
+def _line_sort_key(line: str):
+    m = re.search(r"(\d+)", line or "")
+    return (0 if "tram" in (line or "").lower() else 1, int(m.group(1)) if m else 999, line or "")
+
+
+_STOP_SEARCH_Q = """
+    CALL db.index.fulltext.queryNodes('stop_fts', $fts) YIELD node AS s, score
+    RETURN s.name AS name, coalesce(s.aliases, []) AS aliases, s.lines AS lines,
+           s.latitude AS lat, s.longitude AS lon, s.district AS district,
+           s.wheelchair_accessible AS wheelchair, score
+    ORDER BY score DESC LIMIT 8
+"""
+
+_LINE_ROUTES_Q = """
+    MATCH (l:Line) WHERE l.name IN $names
+    RETURN l.name AS name, l.route_description AS route
+"""
+
+_STOP_FILLER_RE = re.compile(
+    r"\b(?:haltestelle|stra(?:ss|ß)enbahnhaltestelle|bushaltestelle|tram stop|bus stop|stop|station)\b",
+    re.IGNORECASE)
+
+
+@mcp.tool()
+def get_stop(query: str) -> str:
+    """Look up a tram/bus STOP by name: which lines serve it and where they go.
+
+    Use this for "which lines stop at X?", "does a tram stop at X?", "what
+    serves <stop>?" — instead of writing stop Cypher. It understands that one
+    physical stop can be stored under two names (e.g. "Universitätsplatz" and
+    "Opernhaus" are the same stop) and returns the lines of BOTH, and it lists
+    same-named platforms ("Hauptbahnhof") separately with their own lines.
+
+    Args:
+        query: the stop's name, e.g. "Universitätsplatz", "Hauptbahnhof",
+               "Alter Markt". German names; typos are tolerated.
+
+    Returns:
+        JSON {found, stops: [{name, also_known_as, lines, trams, buses,
+        district, latitude, longitude}], line_routes: {line: where it runs}}
+        or {found: false}.
+    """
+    search = " ".join(_STOP_FILLER_RE.sub(" ", query or "").split())
+    if not search:
+        return json.dumps({"found": False, "error": "empty query"})
+    escaped = _lucene_escape(search)
+    fts = f"{escaped}~1 {escaped}^2" if len(search) >= 4 else escaped
+    try:
+        rows = _run_read(_STOP_SEARCH_Q, {"fts": fts}, timeout=6.0)
+    except Exception as e:
+        return json.dumps({"found": False, "error": f"stop lookup failed: {e}"})
+
+    scored = []
+    for row in rows:
+        sim = name_similarity(search, row.get("name") or "", row.get("aliases") or [])
+        if sim >= _MIN_SIMILARITY:
+            scored.append((sim, row))
+    if any(sim >= _STRONG_SIMILARITY for sim, _ in scored):
+        scored = [(sim, row) for sim, row in scored if sim >= _STRONG_SIMILARITY]
+    if not scored:
+        return json.dumps({"found": False, "query": query,
+                           "hint": "No stop with that name. Try the German stop name, or look "
+                                   "the place up with find_transit_route / get_building."})
+    scored.sort(key=lambda t: -t[0])
+
+    stops, covered = [], set()
+    for _, row in scored[:4]:
+        name = row["name"]
+        if name in covered:
+            continue   # already listed as the same stop under its other name
+        siblings = _stop_siblings(name)
+        covered.add(name)
+        covered.update(s["name"] for s in siblings)
+        lines = set(row.get("lines") or [])
+        for s in siblings:
+            lines.update(s.get("lines") or [])
+        ordered = sorted(lines, key=_line_sort_key)
+        entry = {
+            "name": name,
+            "lines": ordered,
+            "trams": [ln for ln in ordered if "tram" in ln.lower()],
+            "buses": [ln for ln in ordered if "bus" in ln.lower()],
+            "district": row.get("district"),
+            "latitude": row.get("lat"),
+            "longitude": row.get("lon"),
+        }
+        if siblings:
+            entry["also_known_as"] = [s["name"] for s in siblings]
+        if row.get("wheelchair") is not None:
+            entry["wheelchair_accessible"] = row["wheelchair"]
+        stops.append(entry)
+
+    all_lines = sorted({ln for s in stops for ln in s["lines"]}, key=_line_sort_key)
+    try:
+        routes = {r["name"]: r["route"] for r in
+                  _run_read(_LINE_ROUTES_Q, {"names": all_lines}, timeout=6.0) if r.get("route")}
+    except Exception:
+        routes = {}
+    out = {"found": True, "query": query, "stops": stops, "line_routes": routes}
+    if len(stops) > 1:
+        out["note"] = ("Several stops match — they are separate boarding points. Say which "
+                       "lines stop at which one.")
+    return json.dumps(out, indent=2, ensure_ascii=False, default=str)
+
+
+# ---------------------------------------------------------------------------
+# Transit time ESTIMATE. The graph has the network (stops, lines, order) but no
+# timetable, so a transit answer had no minutes at all and could not be weighed
+# against "bike, 9 minutes". This estimates the trip from the stop coordinates:
+# per hop a dwell/acceleration allowance plus the distance at tram cruising
+# speed (about 90 s for a typical 500 m hop, i.e. ~20 km/h door to door), the
+# walks at each end, and a flat allowance per transfer. It is an estimate, is
+# labelled as one, and excludes the wait for the first vehicle.
+# ---------------------------------------------------------------------------
+_HOP_DWELL_S = 30.0          # stop, doors, pulling away
+_HOP_CRUISE_MPS = 8.3        # ~30 km/h between stops
+_HOP_TRACK_FACTOR = 1.15     # track length vs straight line between stops
+_HOP_MIN_S = 60.0            # also covers stop pairs with identical coordinates
+_HOP_TYPICAL_S = 90.0        # used when a hop's distance cannot be trusted
+_HOP_MAX_M = 3000.0          # a longer "hop" means a stop with wrong coordinates
+                             # (a few sit 30-40 km outside the city in the graph)
+_WALK_MPS = 1.0              # straight-line metres per second (~4.7 km/h on real paths)
+_TRANSFER_ALLOWANCE_S = 300  # change platform + wait for the connection
+
+_STOP_COORDS_Q = """
+    MATCH (s:Stop) WHERE s.name IN $names
+    RETURN s.name AS name, s.latitude AS lat, s.longitude AS lon
+"""
+
+
+def _minutes(seconds: float) -> int:
+    return max(1, int(math.floor(seconds / 60.0 + 0.5))) if seconds > 0 else 0
+
+
+def _ride_seconds(stops: list, coords: dict) -> float:
+    total = 0.0
+    for a, b in zip(stops, stops[1:]):
+        ca, cb = coords.get(a), coords.get(b)
+        hop_m = haversine_m(ca[0], ca[1], cb[0], cb[1]) if ca and cb else None
+        if hop_m is None or hop_m > _HOP_MAX_M:
+            total += _HOP_TYPICAL_S
+            continue
+        total += max(_HOP_MIN_S, _HOP_DWELL_S + hop_m * _HOP_TRACK_FACTOR / _HOP_CRUISE_MPS)
+    return total
+
+
+def _estimate_minutes(segments: list, origin_walk_m, dest_walk_m) -> dict | None:
+    """Fill `ride_minutes` on each segment and return the trip estimate, or
+    None when the stop coordinates are unavailable."""
+    names = sorted({s for seg in segments for s in seg.get("stops") or []})
+    try:
+        rows = _run_read(_STOP_COORDS_Q, {"names": names}, timeout=6.0)
+    except Exception:
+        return None
+    coords = {r["name"]: (r["lat"], r["lon"]) for r in rows
+              if r.get("lat") is not None and r.get("lon") is not None}
+    if not coords:
+        return None
+    ride_s = 0.0
+    for seg in segments:
+        seg_s = _ride_seconds(seg.get("stops") or [], coords)
+        seg["ride_minutes"] = _minutes(seg_s)
+        ride_s += seg_s
+    walk_s = (float(origin_walk_m or 0) + float(dest_walk_m or 0)) / _WALK_MPS
+    transfer_s = _TRANSFER_ALLOWANCE_S * max(0, len(segments) - 1)
+    return {
+        "total": _minutes(ride_s + walk_s + transfer_s),
+        "riding": _minutes(ride_s),
+        "walking": _minutes(walk_s),
+        "transfers": _minutes(transfer_s),
+        "basis": ("Estimate from stop distances, NOT a timetable. Excludes the wait for the "
+                  "first tram/bus. Say it as 'roughly' / 'about', plus the wait."),
+    }
+
+
 _NEAREST_STOP_Q = """
-    MATCH (s:Stop)
+    MATCH (s:Stop) WHERE size(coalesce(s.lines, [])) > 0
     WITH s, point.distance(point({latitude: $lat, longitude: $lon}),
                            point({latitude: s.latitude, longitude: s.longitude})) AS d
     RETURN s.name AS stop_name, s.latitude AS stop_lat, s.longitude AS stop_lon,
@@ -907,8 +1353,10 @@ def find_transit_route(origin: str, destination: str,
             from where they are. Leave empty when the origin is a named place.
 
     Returns:
-        JSON with route segments, transfer points, total stops, and walking
-        distances.
+        JSON with route segments, transfer points, stops ridden, walking
+        distances, and `estimated_minutes` — an ESTIMATE from stop distances
+        (ride + walks + an allowance per transfer), not a timetable, without
+        the wait for the first vehicle.
     """
     _GERMAN_NAME_HINT = ("If this is an English description of a place, retry "
                          "with its German name (e.g. \"Foreigners' Office\" -> "
@@ -954,17 +1402,50 @@ def find_transit_route(origin: str, destination: str,
     if dest_here is not None or _coords_from_text(destination):
         destination = destination if is_self_reference(destination) else "your location"
 
+    _served_stop(origin_r)
+    _served_stop(dest_r)
     o = origin_r["nearest_stop"]["name"]
     d = dest_r["nearest_stop"]["name"]
 
-    if o == d:
+    # The same physical stop under its other name is an equally good place to
+    # board or get off (see _stop_siblings) — and may be the only one the
+    # trams serve.
+    o_sibs = _stop_siblings(o)
+    d_sibs = _stop_siblings(d)
+    o_opts = [o] + [s["name"] for s in o_sibs]
+    d_opts = [d] + [s["name"] for s in d_sibs]
+
+    if set(o_opts) & set(d_opts):
         return json.dumps({
             "origin": _transit_endpoint(origin, origin_r),
             "destination": _transit_endpoint(destination, dest_r),
             "message": "Origin and destination resolve to the same stop.",
         })
 
-    best_path = _find_best_path(o, d)
+    best_path = _best_path_in_memory(o_opts, d_opts)
+    if best_path is not None:
+        used_o, used_d = best_path["stops"][0], best_path["stops"][-1]
+    else:
+        # Network not loadable in memory: the database strategies, per pair.
+        best_cost = None
+        for o_name in o_opts:
+            for d_name in d_opts:
+                path = _find_best_path(o_name, d_name)
+                if path is None:
+                    continue
+                changes = sum(1 for a, b in zip(path["lines"], path["lines"][1:]) if a != b)
+                cost = len(path["stops"]) + _TRANSFER_PENALTY * changes
+                if best_cost is None or cost < best_cost:
+                    best_path, best_cost = path, cost
+                    used_o, used_d = o_name, d_name
+
+    if best_path is not None:
+        for used, sibs, endpoint in ((used_o, o_sibs, origin_r), (used_d, d_sibs, dest_r)):
+            sib = next((s for s in sibs if s["name"] == used), None)
+            if sib:
+                endpoint["nearest_stop"] = {**endpoint["nearest_stop"], "name": sib["name"],
+                                            "lat": sib["lat"], "lon": sib["lon"]}
+        o, d = used_o, used_d
 
     if best_path is None:
         return json.dumps({
@@ -988,8 +1469,11 @@ def find_transit_route(origin: str, destination: str,
             seg_line = lines_used[i]
             seg_to = stop_names[i + 1]
 
-            # Look up the terminal stop in the travel direction
-            direction = _get_line_direction(seg_line, stop_names[seg_start], seg_to)
+            # The terminal the vehicle is heading for: read off the edge the
+            # path actually uses, else looked up in the graph.
+            hop_dirs = best_path.get("directions") or []
+            direction = (_terminal_of(hop_dirs[seg_start]) if seg_start < len(hop_dirs) else None) \
+                or _get_line_direction(seg_line, stop_names[seg_start], seg_to)
 
             segments.append({
                 "line": seg_line,
@@ -997,21 +1481,29 @@ def find_transit_route(origin: str, destination: str,
                 "to": seg_to,
                 "direction": direction,
                 "stops": stop_names[seg_start:i + 2],
-                "num_stops": i + 2 - seg_start,
+                # Stops RIDDEN (boarding stop not counted): "ride 2 stops".
+                # It used to count the boarding stop too, so the card said 3
+                # where the answer text said 2.
+                "num_stops": i + 1 - seg_start,
             })
             if line_changes:
                 transfers.append(stop_names[i + 1])
             seg_start = i + 1
 
+    estimate = _estimate_minutes(segments,
+                                 origin_r["nearest_stop"].get("walk_m"),
+                                 dest_r["nearest_stop"].get("walk_m"))
     result = {
         "origin": _transit_endpoint(origin, origin_r),
         "destination": _transit_endpoint(destination, dest_r),
-        "total_stops": len(stop_names),
+        "total_stops": len(stop_names) - 1,   # stops ridden, as in the segments
         "total_transfers": len(transfers),
         "transfer_points": transfers,
         "segments": segments,
         "all_stops": stop_names,
     }
+    if estimate:
+        result["estimated_minutes"] = estimate
     # Destination runners-up only (an origin is never questioned — it's where
     # the user IS): lets the agent close with "there's also one in <district>".
     if dest_r.get("alternatives"):

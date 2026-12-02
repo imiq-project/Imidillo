@@ -19,7 +19,7 @@ try:
 except ImportError:
     pass
 
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from fastapi import (
     BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException,
     Request, UploadFile,
@@ -43,17 +43,21 @@ import time
 from APP import get_app
 from models import Coordinates
 from config import (
-    REDIS_URL, AGENT_TIMEOUT, IMIQ_GEOCODE_URL,
+    REDIS_URL, AGENT_TIMEOUT, IMIQ_GEOCODE_URL, CORS_ALLOW_ORIGIN_REGEX, SESSION_STORE_PATH,
     ELEVENLABS_API_KEY, ELEVENLABS_VOICE_ID,
     ELEVENLABS_TTS_MODEL, ELEVENLABS_TTS_FAST_MODEL, ELEVENLABS_STT_MODEL,
     ELEVENLABS_TTS_STABILITY, VOICE_REACTION_MODEL,
     STUDY_LOCATION, STUDY_LOCATION_NAME,
 )
 from services.voice_reaction import voice_reaction
+from services.client_identity import rate_limit_key
+from services.session_store import SessionStore, hash_token
 from clients.elevenlabs_client import ElevenLabsClient, VoiceError
 from clients.imiq_geocode_client import IMIQGeocodeClient
 from clients.ors_client import decode_geometry
+from mcp_servers._conditions import aq_band as _aq_band, unpack_ui
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage
+from graph.tool_leak import TOOL_CALL_RETRY_NOTE, ToolCallLeakGuard, tool_leak_apology
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 logger = logging.getLogger("magdeburg_api")
@@ -70,13 +74,23 @@ ctx = get_app()
 SESSION_TIMEOUT_SECONDS = 1800  # 30 minutes
 _session_last_active: Dict[str, float] = {}
 _session_histories: Dict[str, list] = {}
+# session id -> SHA-256 of its token (the token itself is only ever held by
+# the client; see services/session_store.py).
 _session_tokens: Dict[str, str] = {}
 _session_active_lock = threading.Lock()
+
+# Sessions survive a restart: the dictionaries above (and the pinned places
+# below) are snapshotted to one local file every few seconds while they change
+# and read back at startup. SESSION_STORE_PATH="" keeps them in memory only.
+_session_store = SessionStore(SESSION_STORE_PATH, SESSION_TIMEOUT_SECONDS)
+_sessions_dirty = threading.Event()
+SESSION_FLUSH_INTERVAL = 5.0  # seconds
 
 
 def _touch_session(session_id: str) -> None:
     with _session_active_lock:
         _session_last_active[session_id] = time.time()
+    _sessions_dirty.set()
 
 
 def _auto_cleanup_sessions() -> None:
@@ -92,6 +106,7 @@ def _auto_cleanup_sessions() -> None:
             _session_tokens.pop(sid, None)
             _session_pinned.pop(sid, None)
     if expired:
+        _sessions_dirty.set()
         logger.info(f"Auto-cleaned {len(expired)} expired session(s)")
 
 
@@ -108,9 +123,35 @@ def verify_session_token(
         expected = _session_tokens.get(session_id)
     if expected is None:
         raise HTTPException(status_code=404, detail="unknown session_id")
-    if not x_session_token or not secrets.compare_digest(expected, x_session_token):
+    if not x_session_token or not secrets.compare_digest(expected, hash_token(x_session_token)):
         raise HTTPException(status_code=401, detail="invalid or missing session token")
     return session_id
+
+
+def _flush_sessions() -> bool:
+    """Write the session snapshot if anything changed since the last one.
+    Blocking (file I/O) — call via asyncio.to_thread from the event loop."""
+    if not _session_store.enabled or not _sessions_dirty.is_set():
+        return False
+    _sessions_dirty.clear()
+    with _session_active_lock:
+        last = dict(_session_last_active)
+        hist = {sid: list(msgs) for sid, msgs in _session_histories.items()}
+        toks = dict(_session_tokens)
+        pins = {sid: list(p) for sid, p in _session_pinned.items()}
+    ok = _session_store.save(last, hist, toks, pins)
+    if not ok:
+        _sessions_dirty.set()      # try again on the next tick
+    return ok
+
+
+async def _session_flush_loop():
+    while True:
+        await asyncio.sleep(SESSION_FLUSH_INTERVAL)
+        try:
+            await asyncio.to_thread(_flush_sessions)
+        except Exception:
+            logger.exception("session snapshot failed")
 
 
 async def _cleanup_loop():
@@ -168,6 +209,7 @@ def _add_to_history(session_id: str, query: str, response: str) -> None:
         total = sum(len(m["content"]) for m in history)
         while total > MAX_HISTORY_BYTES and len(history) > 2:
             total -= len(history.pop(0)["content"])
+    _sessions_dirty.set()
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +221,17 @@ def _add_to_history(session_id: str, query: str, response: str) -> None:
 # ---------------------------------------------------------------------------
 _session_pinned: Dict[str, list] = {}
 _PINNED_MAX = 20  # newest win; enough for several answers' worth of pins
+
+# Sessions that were live when the previous process stopped.
+if _session_store.enabled:
+    _restored = _session_store.load()
+    _session_last_active.update(_restored["last_active"])
+    _session_histories.update(_restored["histories"])
+    _session_tokens.update(_restored["tokens"])
+    _session_pinned.update(_restored["pinned"])
+    logger.info("Sessions: %d restored from %s", len(_restored["tokens"]), _session_store.path)
+else:
+    logger.info("Sessions: kept in memory only (SESSION_STORE_PATH is empty)")
 
 
 def _remember_pins(session_id: str, cards: list) -> None:
@@ -197,6 +250,7 @@ def _remember_pins(session_id: str, cards: list) -> None:
             pinned[:] = [p for p in pinned if p["name"].lower() != entry["name"].lower()]
             pinned.append(entry)
         del pinned[:max(0, len(pinned) - _PINNED_MAX)]
+    _sessions_dirty.set()
 
 
 def _get_pinned_context(session_id: str) -> str:
@@ -297,6 +351,30 @@ class RateLimiter:
 _rate_limiter = RateLimiter()
 
 
+def _rate_limit_key(http_request: Request, session_id: Optional[str] = None) -> str:
+    """Who a request counts against in the rate limiter: the client address,
+    the address a trusted proxy forwarded, or — behind a proxy that forwards
+    none — the conversation (rules and reasons: services/client_identity.py)."""
+    peer = http_request.client.host if http_request.client else "unknown"
+    return rate_limit_key(peer, http_request.headers, session_id)
+
+
+# Ceiling for everything arriving through one proxy that forwards no client
+# address (then buckets are per conversation, and sessions are free to open).
+RATE_LIMIT_PROXY_MAX = RATE_LIMIT_MAX * 15
+
+
+async def _allow_request(http_request: Request, session_id: Optional[str] = None,
+                         prefix: str = "", max_requests: Optional[int] = None) -> bool:
+    key = _rate_limit_key(http_request, session_id)
+    if not await _rate_limiter.check(prefix + key, max_requests):
+        return False
+    if "|" in key:   # per-conversation bucket: also hold the proxy as a whole to a ceiling
+        peer = key.split("|", 1)[0]
+        return await _rate_limiter.check(f"{prefix}proxy:{peer}", RATE_LIMIT_PROXY_MAX)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Nearest-stop cache — avoids a Neo4j round-trip on every message when the
 # user barely moves between turns. Keyed by rounded coordinates (~111 m at
@@ -356,6 +434,7 @@ _mcp_stack = None  # AsyncExitStack holding the persistent MCP sessions (opened 
 async def lifespan(app: FastAPI):
     global _cleanup_task, _mcp_stack
     _cleanup_task = asyncio.create_task(_cleanup_loop())
+    flush_task = asyncio.create_task(_session_flush_loop())
 
     # MCP is the ONLY tool path (no in-process fallback). Open persistent stdio
     # sessions to the 4 MCP servers and build the single gpt-5.4 agent on them.
@@ -401,10 +480,13 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         _cleanup_task.cancel()
-        try:
-            await _cleanup_task
-        except asyncio.CancelledError:
-            pass
+        flush_task.cancel()
+        for task in (_cleanup_task, flush_task):
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        _flush_sessions()      # last snapshot, so a clean shutdown loses nothing
         if _mcp_stack is not None:
             try:
                 await _mcp_stack.aclose()
@@ -421,8 +503,12 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    # Restrict to local dev + OVGU domains. Update via env var for other environments.
-    allow_origins=["http://localhost:*", "http://127.0.0.1:*", "https://*.ovgu.de"],
+    # Local dev (any port) + OVGU domains; override with CORS_ALLOW_ORIGIN_REGEX.
+    # A regex, because `allow_origins` compares literally: the earlier entries
+    # "http://localhost:*" and "https://*.ovgu.de" matched no real origin, so
+    # cross-origin embedding never worked (the widget is served same-origin or
+    # through the dashboard gateway, which is why nobody noticed).
+    allow_origin_regex=CORS_ALLOW_ORIGIN_REGEX,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -585,6 +671,8 @@ def _card_transit_route(data):
         "total_stops": data.get("total_stops"),
         "total_transfers": data.get("total_transfers") or 0,
         "transfer_points": data.get("transfer_points") or [],
+        # Estimated trip time in minutes (from stop distances, no timetable).
+        "est_minutes": (data.get("estimated_minutes") or {}).get("total"),
         "segments": [
             {
                 "line": s.get("line"),
@@ -592,6 +680,7 @@ def _card_transit_route(data):
                 "from": s.get("from"),
                 "to": s.get("to"),
                 "num_stops": s.get("num_stops"),
+                "ride_minutes": s.get("ride_minutes"),
                 "stops": s.get("stops") or [],
             }
             for s in (data.get("segments") or [])
@@ -610,38 +699,13 @@ def _coords_pair(obj):
     return [lat, lon]
 
 
-# Qualitative air-quality band for the card (the agent still gets raw µg/m³).
-# Simplified WHO/EU-style breakpoints over the pollutants we carry (µg/m³):
-# (good_max, moderate_max). The card shows the WORST band across the pollutants
-# that are present.
-_AQ_BREAKPOINTS = {
-    "pm25": (15, 35),
-    "pm10": (30, 50),
-    "no2": (40, 100),
-    "o3": (100, 160),
-}
-
-
-def _aq_band(pollutants):
-    """'good' | 'moderate' | 'poor' from a {no2, pm25, pm10, o3} dict, or None."""
-    if not isinstance(pollutants, dict):
-        return None
-    rank = {"good": 0, "moderate": 1, "poor": 2}
-    worst = None
-    for key, (good_max, mod_max) in _AQ_BREAKPOINTS.items():
-        try:
-            v = float(pollutants.get(key))
-        except (TypeError, ValueError):
-            continue
-        band = "good" if v <= good_max else ("moderate" if v <= mod_max else "poor")
-        if worst is None or rank[band] > rank[worst]:
-            worst = band
-    return worst
-
-
 def _card_route(data, mode, endpoints=None):
     if not isinstance(data, dict) or data.get("success") is False or data.get("available") is False:
         return None
+    # The live readings for the card (air, weather, parking, congestion) travel
+    # packed in `_map`: the routing server shows the agent only the conditions
+    # worth saying (mcp_servers/_conditions.py), but the card still gets them all.
+    data = {**data, **unpack_ui(data.get("_map"))}
 
     def _num(x):
         return x if isinstance(x, (int, float)) else None
@@ -660,9 +724,8 @@ def _card_route(data, mode, endpoints=None):
         "congestion": traffic.get("congestion"),
         "directions": (data.get("directions") or data.get("instructions") or [])[:8],
     }
-    # Live per-mode enrichments for the card. The agent still receives the raw
-    # tool result with exact numbers; these are the compact, icon-friendly
-    # forms. Driving → nearest live parking (congestion is already set above);
+    # Live per-mode readings for the card, in compact, icon-friendly form.
+    # Driving → nearest live parking (congestion is already set above);
     # walking/cycling → qualitative air band + a weather hint.
     if mode == "driving":
         pk = data.get("destination_parking")
@@ -920,6 +983,9 @@ def _extract_cards_from_tool(tool_name, raw_output):
     if "driving_route" in name:
         c = _card_route(data, "driving")
         return [c] if c else []
+    # Stop lookup → pin each matching stop.
+    if "get_stop" in name and isinstance(data, dict):
+        return _card_places_generic(data.get("stops") or [], cap=4, kind="stop")
     # Place lookups → map pin at the resolved coordinates.
     if "get_building" in name:
         c = _card_place(data, kind="building")
@@ -1148,25 +1214,49 @@ async def _stream_chat(message: str, orig_message: str, session_id: str,
     inputs = {"messages": [HumanMessage(content=user_msg)]}
     queue: asyncio.Queue = asyncio.Queue()
 
-    async def _producer():
+    async def _run_once(agent_inputs):
+        """One pass of the agent, streaming its visible text onto the queue.
+        Returns (leaked, final_msgs): `leaked` means the model typed a tool
+        call as answer text — nothing of that pass was sent to the client."""
         stripper = _ThinkStripper()
+        guard = ToolCallLeakGuard()
         final_msgs = None
-        try:
-            async for mode, data in agent.astream(inputs, stream_mode=["values", "messages"]):
+        async with aclosing(agent.astream(agent_inputs, stream_mode=["values", "messages"])) as stream:
+            async for mode, data in stream:
                 if mode == "messages":
                     chunk = data[0] if isinstance(data, tuple) else data
                     if isinstance(chunk, AIMessageChunk):
                         piece = _coerce_output_str(chunk)
                         if piece:
-                            visible = stripper.feed(piece)
+                            visible = guard.feed(stripper.feed(piece))
+                            if guard.leaked:
+                                return True, None
                             if visible:
                                 await queue.put(("token", visible))
                 elif mode == "values":
                     if isinstance(data, dict) and data.get("messages"):
                         final_msgs = data["messages"]
-            tail = stripper.flush()
-            if tail:
-                await queue.put(("token", tail))
+        tail = guard.feed(stripper.flush()) + guard.flush()
+        if guard.leaked:
+            return True, None
+        if tail:
+            await queue.put(("token", tail))
+        return False, final_msgs
+
+    async def _producer():
+        try:
+            leaked, final_msgs = await _run_once(inputs)
+            if leaked:
+                # Seen with gpt-5.4: instead of calling tools it writes the call
+                # as text ("<function_calls>…") and then answers from nothing.
+                # The guard held that text back; run the turn once more.
+                logger.warning(f"[STREAM] model typed a tool call as text; retrying (session={session_id})")
+                retry_inputs = {"messages": [HumanMessage(content=user_msg + "\n\n" + TOOL_CALL_RETRY_NOTE)]}
+                leaked, final_msgs = await _run_once(retry_inputs)
+            if leaked:
+                logger.error(f"[STREAM] tool call typed as text twice (session={session_id})")
+                await queue.put(("token", tool_leak_apology(language)))
+                final_msgs = None
             await queue.put(("final", final_msgs))
         except asyncio.CancelledError:
             raise
@@ -1237,6 +1327,15 @@ async def _stream_chat(message: str, orig_message: str, session_id: str,
                         full_text = c.strip()
                         yield f"data: {json.dumps({'type':'token','content':full_text})}\n\n"
                         break
+
+        # Which tools the agent called this turn (the non-streaming graph node
+        # prints these; without this line a streamed turn left no trace of
+        # where an answer's facts came from).
+        if final_msgs:
+            calls = [f"{tc.get('name')}({json.dumps(tc.get('args') or {}, ensure_ascii=False)[:220]})"
+                     for m in final_msgs for tc in (getattr(m, "tool_calls", None) or [])]
+            if calls:
+                logger.info(f"Tools: {_redact_pii(' | '.join(calls))} | Session: {session_id}")
 
         # Map cards from the final tool transcript.
         if final_msgs:
@@ -1448,8 +1547,7 @@ async def chat_endpoint(
     background_tasks: BackgroundTasks,
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
 ):
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    if not await _rate_limiter.check(client_ip):
+    if not await _allow_request(http_request, request.session_id):
         raise HTTPException(status_code=429, detail="Rate limit exceeded")
 
     session_id = request.session_id
@@ -1459,7 +1557,7 @@ async def chat_endpoint(
             expected = _session_tokens.get(session_id)
         if expected is None:
             raise HTTPException(status_code=404, detail="unknown session_id")
-        if not x_session_token or not secrets.compare_digest(expected, x_session_token):
+        if not x_session_token or not secrets.compare_digest(expected, hash_token(x_session_token)):
             raise HTTPException(status_code=401, detail="invalid or missing session token")
     else:
         import uuid
@@ -1636,7 +1734,7 @@ async def session_start():
     session_id = str(uuid.uuid4())
     session_token = secrets.token_urlsafe(32)
     with _session_active_lock:
-        _session_tokens[session_id] = session_token
+        _session_tokens[session_id] = hash_token(session_token)
     _touch_session(session_id)
     logger.info(f"Session started: {session_id}")
     # `voice` tells the widget whether the ElevenLabs proxy is configured, so
@@ -1656,6 +1754,7 @@ async def session_end(session_id: str = Depends(verify_session_token)):
         _session_histories.pop(session_id, None)
         _session_tokens.pop(session_id, None)
         _session_pinned.pop(session_id, None)
+    _sessions_dirty.set()
     logger.info(f"Session '{session_id}' destroyed")
     return {"status": "ok", "session_id": session_id}
 
@@ -1673,6 +1772,7 @@ async def chat_reset(
     with _session_active_lock:
         _session_histories.pop(session_id, None)
         _session_pinned.pop(session_id, None)
+    _sessions_dirty.set()
     logger.info(f"Session '{session_id}' history cleared")
     return {"status": "ok", "session_id": session_id}
 
@@ -1741,15 +1841,15 @@ def _voice_cache_path(text: str, language: Optional[str], model: str) -> str:
 
 # Voice needs more headroom than /chat: one spoken turn = ack (+ filler) +
 # answer chunks. At 20/min a lively hands-free session tripped 429s, and each
-# 429 knocked one chunk down to the browser fallback voice mid-answer.
+# 429 left one chunk of the answer unspoken (there is no backup voice).
 VOICE_RATE_LIMIT_MAX = 40
 
 
-async def _voice_rate_limit(http_request: Request) -> None:
+async def _voice_rate_limit(http_request: Request, session_id: Optional[str] = None) -> None:
     """Voice calls get their own limiter bucket: one spoken answer is 1 chat
     call + several small TTS chunks, and those chunks must not starve /chat."""
-    client_ip = http_request.client.host if http_request.client else "unknown"
-    if not await _rate_limiter.check(f"voice:{client_ip}", VOICE_RATE_LIMIT_MAX):
+    if not await _allow_request(http_request, session_id, prefix="voice:",
+                                max_requests=VOICE_RATE_LIMIT_MAX):
         raise HTTPException(status_code=429, detail="Voice rate limit exceeded")
 
 
@@ -1774,7 +1874,7 @@ async def voice_tts(
     http_request: Request,
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
 ):
-    await _voice_rate_limit(http_request)
+    await _voice_rate_limit(http_request, request.session_id)
     verify_session_token(request.session_id, x_session_token)
     if not _voice.available:
         raise HTTPException(status_code=503, detail="Voice not configured")
@@ -1844,7 +1944,7 @@ async def voice_stt(
     language: Optional[str] = Form(None, max_length=8),
     x_session_token: Optional[str] = Header(default=None, alias="X-Session-Token"),
 ):
-    await _voice_rate_limit(http_request)
+    await _voice_rate_limit(http_request, session_id)
     verify_session_token(session_id, x_session_token)
     if not _voice.available:
         raise HTTPException(status_code=503, detail="Voice not configured")

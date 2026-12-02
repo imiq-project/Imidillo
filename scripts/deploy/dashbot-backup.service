@@ -1,0 +1,22 @@
+# Dashbot ops: weekly dump of the Neo4j graph (one-shot).
+# Paired with dashbot-backup.timer. The hand-curated campus buildings, stops
+# and lines cannot be rebuilt from OpenStreetMap, and an Aura Free instance
+# that stays paused long enough is deleted - this dump is the only copy.
+# Writes nodes/relationships/counts JSON into <checkout>/backups/ and keeps
+# the 8 newest weekly dumps. Restore with ingestion/loaders/restore_backup.py.
+# Adjust WorkingDirectory/ExecStart/User to the checkout on the deployment
+# box, then: sudo cp * /etc/systemd/system/ && sudo systemctl daemon-reload
+
+[Unit]
+Description=Dashbot: weekly Neo4j graph dump
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The repo checkout (the script finds .env two folders above itself):
+WorkingDirectory=/opt/dashbot
+# The venv's python; needs 'neo4j' and 'python-dotenv' (the app venv has both).
+ExecStart=/opt/dashbot/.venv/bin/python ingestion/loaders/dump_backup.py --tag weekly --keep 8
+# Run as the unprivileged user that owns the checkout:
+User=dashbot

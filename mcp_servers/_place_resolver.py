@@ -210,7 +210,7 @@ _BY_NUMBER_Q = """
         WITH b
         OPTIONAL MATCH (b)-[:ACCESSIBLE_STOP|NEAREST_STOP]->(sd:Stop)
         WITH b, collect(DISTINCT sd) AS direct
-        MATCH (s:Stop)
+        MATCH (s:Stop) WHERE size(coalesce(s.lines, [])) > 0
         WITH s, direct, point.distance(
             point({latitude: b.latitude, longitude: b.longitude}),
             point({latitude: s.latitude, longitude: s.longitude})
@@ -235,7 +235,7 @@ _UNION_Q = """
     CALL {
         // Branch 1: direct stop match
         CALL db.index.fulltext.queryNodes("stop_fts", $fts) YIELD node AS s, score
-        RETURN s.name AS entity_name, 'Stop' AS entity_type,
+        RETURN s.name AS entity_name, 'Stop' AS entity_type, null AS entity_kind,
                COALESCE(s.aliases, []) AS entity_aliases,
                s.latitude AS entity_lat, s.longitude AS entity_lon,
                (CASE WHEN s.source IS NULL THEN 0 ELSE 1 END) AS is_curated,
@@ -253,7 +253,7 @@ _UNION_Q = """
             WITH b
             OPTIONAL MATCH (b)-[:ACCESSIBLE_STOP|NEAREST_STOP]->(sd:Stop)
             WITH b, collect(DISTINCT sd) AS direct
-            MATCH (s:Stop)
+            MATCH (s:Stop) WHERE size(coalesce(s.lines, [])) > 0
             WITH s, direct, point.distance(
                 point({latitude: b.latitude, longitude: b.longitude}),
                 point({latitude: s.latitude, longitude: s.longitude})
@@ -262,7 +262,7 @@ _UNION_Q = """
             RETURN s AS chosen_stop, dist AS walk_m
             ORDER BY dist LIMIT 1
         }
-        RETURN b.name AS entity_name, 'Building' AS entity_type,
+        RETURN b.name AS entity_name, 'Building' AS entity_type, null AS entity_kind,
                COALESCE(b.aliases, []) AS entity_aliases,
                b.latitude AS entity_lat, b.longitude AS entity_lon,
                (CASE WHEN b.source IS NULL THEN 0 ELSE 1 END) AS is_curated,
@@ -274,13 +274,16 @@ _UNION_Q = """
 
         // Branch 3: poi_fts -> nearest bound stop (NEAREST_STOP/ACCESSIBLE_STOP)
         // or geographic nearest, picked by real distance.
+        // (tourist information boards are named after the sight they describe
+        // and may stand kilometres from it; they are never a destination)
         CALL db.index.fulltext.queryNodes("poi_fts", $fts) YIELD node AS p, score
+        WHERE coalesce(p.osm_tourism, '') <> 'information'
         WITH p, score LIMIT 3
         CALL {
             WITH p
             OPTIONAL MATCH (p)-[:NEAREST_STOP|ACCESSIBLE_STOP]->(sd:Stop)
             WITH p, collect(DISTINCT sd) AS direct
-            MATCH (s:Stop)
+            MATCH (s:Stop) WHERE size(coalesce(s.lines, [])) > 0
             WITH s, direct, point.distance(
                 point({latitude: p.latitude, longitude: p.longitude}),
                 point({latitude: s.latitude, longitude: s.longitude})
@@ -289,7 +292,7 @@ _UNION_Q = """
             RETURN s AS chosen_stop, dist AS walk_m
             ORDER BY dist LIMIT 1
         }
-        RETURN p.name AS entity_name, 'POI' AS entity_type,
+        RETURN p.name AS entity_name, 'POI' AS entity_type, p.type AS entity_kind,
                COALESCE(p.aliases, []) AS entity_aliases,
                p.latitude AS entity_lat, p.longitude AS entity_lon,
                (CASE WHEN p.source IS NULL THEN 0 ELSE 1 END) AS is_curated,
@@ -297,7 +300,7 @@ _UNION_Q = """
                chosen_stop.longitude AS stop_lon,
                round(walk_m) AS walk_meters, score AS score, 3 AS priority, p.district AS district
     }
-    RETURN entity_name, entity_type, entity_aliases, entity_lat, entity_lon,
+    RETURN entity_name, entity_type, entity_kind, entity_aliases, entity_lat, entity_lon,
            is_curated, stop_name, stop_lat, stop_lon, walk_meters, score, priority, district
     ORDER BY is_curated ASC, score DESC, priority ASC, walk_meters ASC
     LIMIT 5
@@ -370,14 +373,154 @@ def _same_place(a: dict, b: dict) -> bool:
     return bool(na) and (na == nb or na in nb or nb in na or _ratio(na, nb) >= 0.70)
 
 
+# A candidate at or above this similarity is a near-exact name match.
+_STRONG_SIMILARITY = 0.9
+
+# "Unibibliothek" / "Uni-Bibliothek" / "Uni Bib": the graph spells these out
+# ("Universitätsbibliothek"), and Lucene's one-edit fuzziness cannot bridge an
+# abbreviation, so the short form used to miss the graph entirely and fall
+# through to the geocoder (which answered with the city library).
+_UNI_ABBREV_RE = re.compile(r"^uni[\s\-]*(?!vers)([a-zäöüß]{3,})$", re.IGNORECASE)
+_UNI_TAILS = {"bib": "bibliothek", "bibo": "bibliothek"}
+
+
+def _expand_abbreviation(search: str) -> Optional[str]:
+    """'Unibibliothek' / 'Uni Bib' -> 'Universitätsbibliothek'; None when the
+    query is not that kind of abbreviation."""
+    m = _UNI_ABBREV_RE.match(search.strip())
+    if not m:
+        return None
+    tail = m.group(1).lower()
+    return "Universitäts" + _UNI_TAILS.get(tail, tail)
+
+
+def _name_key(name: str) -> str:
+    """Normalised name without the city word: 'Magdeburg Allee-Center' and
+    'Allee-Center' are the same name."""
+    return " ".join(t for t in _norm_text(name).split() if t not in _SIM_STOPWORDS)
+
+
+def _mark_branches(query: str, candidates: list[dict]) -> None:
+    """Flag (`_branch`) the candidates that are the SAME thing as the top one
+    in another location — the only ones a "nearest to the user" pick may
+    choose between.
+
+    Nearest-pick exists for chains and twin stops ("Lidl", the two
+    Hauptbahnhof platforms). Applied to every candidate it let a different
+    place win just by being closer: "Dom" from the station became the
+    restaurant "Dom Shibuya", "Stern-Center" on campus became the "Campus
+    Welcome Center". A branch of the top candidate is:
+      * the same name ("Lidl" x4; a stop and the place it is named after), or
+      * the query followed by a qualifier, on both sides, for nodes of the same
+        kind and the same origin ("Mensa Uni" / "Mensa Herrenkrug"), or
+      * twin stops: two stops sharing the name before the "/"
+        ("Hauptbahnhof/Kölner Platz" / "Hauptbahnhof/Willy-Brandt-Platz").
+    """
+    if not candidates:
+        return
+    top = candidates[0]
+    top_key = _name_key(top.get("name") or "")
+    q_key = _name_key(query)
+
+    def starts_with_query(key: str) -> bool:
+        return bool(q_key) and (key == q_key or key.startswith(q_key + " "))
+
+    def stop_base(c: dict) -> str:
+        name = c.get("name") or ""
+        return _name_key(name.split("/", 1)[0]) if c.get("type") == "Stop" and "/" in name else ""
+
+    top_is_qualified = starts_with_query(top_key)
+    top_stop_base = stop_base(top)
+    for c in candidates:
+        key = _name_key(c.get("name") or "")
+        same_name = bool(key) and key == top_key
+        qualified_twin = (top_is_qualified and starts_with_query(key)
+                          and c.get("type") == top.get("type")
+                          and c.get("_curated") == top.get("_curated"))
+        twin_stop = bool(top_stop_base) and stop_base(c) == top_stop_base
+        c["_branch"] = c is top or same_name or qualified_twin or twin_stop
+
+
+# POI types that are a BUSINESS. "Rathaus Cafe" is a café named after the town
+# hall, "Dom Shibuya" a restaurant by the cathedral: asked for "Rathaus", such a
+# place must not outrank the Rathaus itself. (It did — the café is a curated
+# node, and curated nodes win ties.)
+_BUSINESS_KINDS = frozenset({
+    "restaurant", "fastfood", "cafe", "bar", "bakery", "icecream", "kiosk",
+    "convenience", "supermarket", "pharmacy", "bank", "atm", "hotel", "postoffice",
+})
+
+
+def _named_after_query(search: str, row: dict) -> bool:
+    """True when `row` is a business whose name merely CONTAINS the query plus
+    more words — a place named after what the user asked for, not the thing
+    itself. An exact name or alias match is never one ("Rathaus Cafe" asked for
+    by its name is the café)."""
+    if row.get("entity_type") != "POI":
+        return False
+    if _norm_text(str(row.get("entity_kind") or "")).replace(" ", "") not in _BUSINESS_KINDS:
+        return False
+    q_key = _name_key(search)
+    names = [row.get("entity_name") or ""] + list(row.get("entity_aliases") or [])
+    return bool(q_key) and all(_name_key(n if isinstance(n, str) else "") != q_key for n in names)
+
+
+def _graph_candidates(run_read: RunRead, search: str, limit: int) -> list[dict]:
+    """Full-text candidates for one query string that pass the similarity
+    gate, ranked and deduplicated to physical places."""
+    escaped = _lucene_escape(search)
+    fts_q = f"{escaped}~1 {escaped}^2" if len(search) >= 4 else escaped
+    rows = run_read(_UNION_Q, {"fts": fts_q}, 6.0)
+    passing: list[tuple] = []
+    for idx, row in enumerate(rows or []):
+        sim = name_similarity(search, row.get("entity_name") or "",
+                              row.get("entity_aliases") or [])
+        if sim >= _MIN_SIMILARITY:
+            # Near-exact matches beat everything; within a band curated first
+            # (the "mensa" decoy rule), then the query's original ranking.
+            low_band = sim < _STRONG_SIMILARITY
+            passing.append((low_band, row.get("is_curated", 1),
+                            -sim if low_band else 0.0, idx, row, sim))
+    if not passing:
+        return []
+
+    # A weak fuzzy hit is a fallback for when nothing matches well. Next to a
+    # near-exact match it is noise: "Stern-Center" also fuzzy-matched every
+    # "... Center" in town, and those then competed on distance and showed up
+    # as map pins.
+    if any(not low_band for low_band, *_ in passing):
+        passing = [t for t in passing if not t[0]]
+
+    # The thing itself before a business named after it — but only when the
+    # thing itself is among the candidates; a chain ("Lidl", all supermarkets)
+    # or a lone match keeps its order.
+    namesake = [_named_after_query(search, t[4]) for t in passing]
+    if any(namesake) and not all(namesake):
+        head = sorted((t for t, n in zip(passing, namesake) if not n), key=lambda t: t[:4])
+        tail = sorted((t for t, n in zip(passing, namesake) if n), key=lambda t: t[:4])
+        passing = head + tail
+    else:
+        passing.sort(key=lambda t: t[:4])
+    distinct: list[dict] = []
+    for _, _, _, _, row, sim in passing:
+        shaped = _shape(row, confidence=sim)
+        if any(_same_place(shaped, kept) for kept in distinct):
+            continue   # a duplicate of a place already kept (curated+OSM)
+        distinct.append(shaped)
+        if len(distinct) >= limit:
+            break
+    return distinct
+
+
 def resolve_place_candidates(run_read: RunRead, query: str, limit: int = 6) -> list[dict]:
     """All DISTINCT in-graph matches for a query, ranked, deduplicated to
     physical places: a curated node and its co-located OSM duplicate collapse to
     one, while genuine chain branches (different locations) are kept separate.
     Empty list when nothing passes the similarity gate.
 
-    Each item is the canonical `resolve_place` shape plus its `confidence`. This
-    is the disambiguation-aware primitive; `resolve_place` returns just the top.
+    Each item is the canonical `resolve_place` shape plus its `confidence` and
+    a `_branch` flag (see `_mark_branches`). This is the disambiguation-aware
+    primitive; `resolve_place` returns just the top.
     """
     search = (query or "").strip()
     if not search:
@@ -389,34 +532,22 @@ def resolve_place_candidates(run_read: RunRead, query: str, limit: int = 6) -> l
         # Numbered campus buildings are unique — exact alias, no ambiguity.
         return [_shape(rows[0], confidence=1.0)] if rows else []
 
-    escaped = _lucene_escape(search)
-    fts_q = f"{escaped}~1 {escaped}^2" if len(search) >= 4 else escaped
-    rows = run_read(_UNION_Q, {"fts": fts_q}, 6.0)
-    passing: list[tuple] = []
-    for idx, row in enumerate(rows or []):
-        sim = name_similarity(search, row.get("entity_name") or "",
-                              row.get("entity_aliases") or [])
-        if sim >= _MIN_SIMILARITY:
-            # Near-exact matches (>= 0.9) beat everything; within a band curated
-            # first (the "mensa" decoy rule), then the query's original ranking.
-            low_band = sim < 0.9
-            passing.append((low_band, row.get("is_curated", 1),
-                            -sim if low_band else 0.0, idx, row, sim))
-    if not passing:
+    # The spelled-out form of an abbreviation is tried first and wins only
+    # when it matches a name near-exactly.
+    expanded = _expand_abbreviation(search)
+    if expanded:
+        found = _graph_candidates(run_read, expanded, limit)
+        if found and (found[0].get("confidence") or 0) >= _STRONG_SIMILARITY:
+            _mark_branches(expanded, found)
+            return found
+
+    distinct = _graph_candidates(run_read, search, limit)
+    if not distinct:
         # Plain substring on stop names (high precision; also the only path
         # when the full-text indexes are unavailable).
         rows = run_read(_FALLBACK_Q, {"search": search.lower()}, 6.0)
         return [_shape(rows[0])] if rows else []
-
-    passing.sort(key=lambda t: t[:4])
-    distinct: list[dict] = []
-    for _, _, _, _, row, sim in passing:
-        shaped = _shape(row, confidence=sim)
-        if any(_same_place(shaped, kept) for kept in distinct):
-            continue   # a duplicate of a place already kept (curated+OSM)
-        distinct.append(shaped)
-        if len(distinct) >= limit:
-            break
+    _mark_branches(search, distinct)
     return distinct
 
 
@@ -443,13 +574,19 @@ def decide_place(candidates: list[dict], anchor: Optional[tuple] = None,
                          "alternatives": [...up to top_n-1]}``
 
     ALWAYS resolves (product decision 2026-08): the user gets an answer
-    immediately instead of a "which one?" round-trip. The pick is the branch
-    nearest `anchor` when one is given (the user's location, or the route's
-    other endpoint), else the top-ranked candidate (near-exact matches first,
-    curated campus nodes before OSM imports — the order `resolve_place_candidates`
-    already returns). The runners-up come back as `alternatives` so the agent
-    can mention them in passing ("there's also one in Sudenburg") — an FYI,
-    never a blocking question.
+    immediately instead of a "which one?" round-trip.
+
+    The pick is the best match (the order `resolve_place_candidates` returns:
+    near-exact names first, curated campus nodes before OSM imports). Distance
+    to `anchor` (the user's location, or the route's other endpoint) decides
+    only BETWEEN BRANCHES of that best match — the same chain, the twin
+    platforms of one stop — never between different places that happen to
+    share a word. Geocoder hits carry no such distinction (the geocoder returns
+    nothing for names it does not know), so all of them count as branches.
+
+    `alternatives` are the other branches, nearest first, so the agent can add
+    "there's also one in Sudenburg". Different places are not alternatives:
+    they used to surface as unrelated pins on the map.
 
     `ask_margin_m` is retained for signature compatibility; it no longer gates
     the pick.
@@ -459,13 +596,18 @@ def decide_place(candidates: list[dict], anchor: Optional[tuple] = None,
     if len(candidates) == 1:
         return {"status": "resolved", "place": candidates[0]}
 
-    if anchor and all(c.get("lat") is not None and c.get("lon") is not None
-                      for c in candidates):
-        ranked = sorted(candidates,
+    if any(c.get("source") for c in candidates):          # geocoder hits
+        pool = list(candidates)
+    else:
+        pool = [c for c in candidates if c.get("_branch")] or [candidates[0]]
+
+    located = all(c.get("lat") is not None and c.get("lon") is not None for c in pool)
+    if anchor and located and len(pool) > 1:
+        ranked = sorted(pool,
                         key=lambda c: _haversine_m(anchor[0], anchor[1], c["lat"], c["lon"]))
         picked_by = "nearest"
     else:
-        ranked = list(candidates)
+        ranked = pool
         picked_by = "best_match"
 
     def _with_distance(c: dict) -> dict:

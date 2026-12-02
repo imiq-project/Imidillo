@@ -84,7 +84,8 @@ const T = {
         cStops: 'stops', cTransfer: 'transfer', cTransfers: 'transfers', cDirect: 'Direct',
         cWalkStart: 'walk start', cWalkEnd: 'walk end', cStart: 'Start', cTransferAt: 'Transfer', cArrive: 'Arrive',
         cStopsAlong: function (n) { return n + ' stop' + (n > 1 ? 's' : '') + ' along the way'; },
-        cRide: function (n) { return 'ride ' + n + ' stops'; },
+        cRide: function (n) { return 'ride ' + n + (n > 1 ? ' stops' : ' stop'); },
+        cEstimate: 'estimated',
         route_walking: 'Walking route', route_cycling: 'Cycling route', route_driving: 'Driving route',
         cTrafficUnit: 'traffic', cTrafficClear: 'Clear traffic', cTrafficSlow: 'Slow traffic', cTrafficHeavy: 'Heavy traffic',
         cFree: 'free', cAirGood: 'Good air', cAirModerate: 'Moderate air', cAirPoor: 'Poor air',
@@ -157,7 +158,8 @@ const T = {
         cStops: 'Haltestellen', cTransfer: 'Umstieg', cTransfers: 'Umstiege', cDirect: 'Direkt',
         cWalkStart: 'Fußweg Start', cWalkEnd: 'Fußweg Ziel', cStart: 'Start', cTransferAt: 'Umsteigen', cArrive: 'Ankunft',
         cStopsAlong: function (n) { return n + (n > 1 ? ' Haltestellen' : ' Haltestelle') + ' unterwegs'; },
-        cRide: function (n) { return n + ' Haltestellen fahren'; },
+        cRide: function (n) { return n + (n > 1 ? ' Haltestellen' : ' Haltestelle') + ' fahren'; },
+        cEstimate: 'geschätzt',
         route_walking: 'Zu Fuß', route_cycling: 'Mit dem Rad', route_driving: 'Mit dem Auto',
         cTrafficUnit: 'Verkehr', cTrafficClear: 'Verkehr frei', cTrafficSlow: 'Stockender Verkehr', cTrafficHeavy: 'Starker Verkehr',
         cFree: 'frei', cAirGood: 'Gute Luft', cAirModerate: 'Mäßige Luft', cAirPoor: 'Schlechte Luft',
@@ -924,7 +926,7 @@ function renderTransitCard(card) {
                 '<div class="db-tl-marker"><div class="db-tl-connector"></div></div>' +
                 '<div class="db-tl-body">' +
                     '<span class="' + badgeClass + '">' + icon + ' ' + dbEscape(s.line || '') + '</span>' +
-                    (s.direction ? '<div class="db-tl-dir"><span class="db-tl-dir-arrow">\u2192</span>' + dbEscape(s.direction) + (s.num_stops ? ' \u00B7 ' + t('cRide')(s.num_stops) : '') + '</div>' : '') +
+                    (s.direction ? '<div class="db-tl-dir"><span class="db-tl-dir-arrow">\u2192</span>' + dbEscape(s.direction) + (s.num_stops ? ' \u00B7 ' + t('cRide')(s.num_stops) : '') + (s.ride_minutes ? ' \u00B7 ~' + s.ride_minutes + ' min' : '') + '</div>' : '') +
                     stopsList +
                 '</div>' +
             '</div>'
@@ -1061,6 +1063,10 @@ function reducedMotion() {
     try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); }
     catch (e) { return false; }
 }
+    // Estimated trip time (from stop distances, no timetable; excludes the wait).
+    if (card.est_minutes) {
+        metrics.push('<span class="db-metric"><span class="db-metric-val">~' + card.est_minutes + ' min</span><span class="db-metric-unit">' + t('cEstimate') + '</span></span>');
+    }
 
 function cancelRouteAnim() {
     if (routeAnim != null) { try { cancelAnimationFrame(routeAnim); } catch (e) {} routeAnim = null; }

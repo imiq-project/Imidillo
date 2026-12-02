@@ -4,7 +4,9 @@ Loads environment variables and exposes constants for all external
 services (FIWARE, OpenAI, Neo4j, ORS) and the LangGraph agent.
 """
 
+import logging
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Any, Optional
@@ -12,6 +14,26 @@ from dotenv import load_dotenv
 
 env_path = Path(__file__).parent / '.env'
 load_dotenv(dotenv_path=env_path)
+
+# Windows only: Python verifies TLS against the Windows certificate store, and
+# that store does not carry every public root until Windows has fetched it once
+# (Neo4j Aura's SSL.com root was missing on a fresh machine, so every graph
+# query failed with CERTIFICATE_VERIFY_FAILED). Point Python at the certifi
+# bundle instead, unless the operator chose a bundle themselves. Set here
+# because every process — api.py and the four MCP servers — imports config
+# first, and the MCP servers inherit the environment.
+if sys.platform == "win32" and not os.environ.get("SSL_CERT_FILE"):
+    try:
+        import certifi
+        os.environ["SSL_CERT_FILE"] = certifi.where()
+    except Exception:
+        pass
+
+
+# The Neo4j driver logs every server notification at WARNING — currently a
+# deprecation notice that quotes the WHOLE query, three times per place lookup,
+# which buried the application's own log lines. Errors still get through.
+logging.getLogger("neo4j.notifications").setLevel(logging.ERROR)
 
 
 def _env(name: str, default: str = "") -> str:
@@ -70,9 +92,11 @@ ORS_BASE_URL = _env("ORS_BASE_URL", "https://api.openrouteservice.org")
 VALHALLA_URL = _env("VALHALLA_URL", "https://valhalla1.openstreetmap.de")
 
 # IMIQ ranked-routes API (GraphHopper-backed) — walking/cycling/driving routes.
-IMIQ_ROUTING_URL = _env(
-    "IMIQ_ROUTING_URL", "https://imiq-app.et.uni-magdeburg.de/api/routing"
-)
+# The public host is the one that answers (the same host as the broker, the
+# geocoder and the events feed); imiq-app.et.uni-magdeburg.de, the earlier
+# default, has refused connections since 2026-12 at the latest.
+IMIQ_ROUTING_PUBLIC_URL = "https://imiq-public.et.uni-magdeburg.de/api/routing"
+IMIQ_ROUTING_URL = _env("IMIQ_ROUTING_URL", IMIQ_ROUTING_PUBLIC_URL)
 
 # Geocoder fallback chain for off-graph place names: the in-house IMIQ
 # geocoder first, then Nominatim (OSM) as the backup tier.
@@ -178,6 +202,34 @@ if STUDY_LOCATION_LAT is not None and STUDY_LOCATION_LON is not None:
     else:
         print("WARNING: STUDY_LOCATION_LAT/LON are outside Magdeburg (lat 52.05-52.20, "
               "lon 11.55-11.75) - study mode ignored.")
+
+
+# ---------------------------------------------------------------------------
+# CORS — which web origins may call the API from a browser (cross-origin).
+# Default: local development on any port, and any https origin under the
+# university's two domains (ovgu.de and uni-magdeburg.de, where the IMIQ
+# dashboard lives). Not needed when the widget is served by this app or
+# through the dashboard gateway (same origin).
+# ---------------------------------------------------------------------------
+CORS_ALLOW_ORIGIN_REGEX = _env(
+    "CORS_ALLOW_ORIGIN_REGEX",
+    r"^(http://(localhost|127\.0\.0\.1)(:\d+)?|https://([a-z0-9-]+\.)*(ovgu|uni-magdeburg)\.de)$",
+)
+
+
+# ---------------------------------------------------------------------------
+# Sessions — a snapshot file so open conversations survive a restart
+# (services/session_store.py). Relative paths are taken from this folder.
+# Holds the conversation text of live sessions (e-mail addresses and phone
+# numbers redacted) and nothing older than the 30-minute session timeout.
+# Set to an empty value to keep sessions in memory only.
+# ---------------------------------------------------------------------------
+_session_store_path = os.getenv("SESSION_STORE_PATH")
+if _session_store_path is None:
+    _session_store_path = "session_store/sessions.json"
+_session_store_path = _session_store_path.strip().strip("'\"")
+SESSION_STORE_PATH = (str((Path(__file__).parent / _session_store_path).resolve())
+                      if _session_store_path else "")
 
 
 # ---------------------------------------------------------------------------

@@ -533,6 +533,11 @@ class FIWAREClient:
             "georel": f"near;maxDistance:{radius}",
             "geometry": "point",
             "coords": f"{latitude},{longitude}",
+            # Without an order the broker returns the matches in storage
+            # order, so `limit=1` handed back an arbitrary sensor inside the
+            # radius, not the nearest one (the Dom got a garage 760 m away
+            # while another stood 200 m from it).
+            "orderBy": "geo:distance",
             "limit": "1",
             "options": "keyValues",
         }

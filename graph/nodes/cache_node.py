@@ -54,8 +54,12 @@ def _extract_location(state: dict) -> Optional[Tuple[float, float]]:
 
 
 def _extract_user_id(state: dict) -> str:
-    """Pull user_id from state with anonymous fallback."""
-    uid = state.get("user_id")
+    """Whose cache bucket this turn belongs to: the user id when the caller
+    sets one, else the SESSION id. Nothing sets `user_id` today, so without the
+    session fallback every conversation shared the "__anon__" bucket — and an
+    answer that depended on one conversation's history ("and how do I get
+    there?") could be served to another."""
+    uid = state.get("user_id") or state.get("session_id")
     if uid is None or uid == "":
         return "__anon__"
     return str(uid)

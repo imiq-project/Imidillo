@@ -92,7 +92,7 @@ class Neo4jBase:
     def _find_nearest_stop(self, session, coords: Coordinates) -> Optional[Dict]:
         self._log(f"[NEO4J]     _find_nearest_stop: lat={coords.lat}, lon={coords.lon}")
         query = """
-            MATCH (s:Stop)
+            MATCH (s:Stop) WHERE size(coalesce(s.lines, [])) > 0
             WITH s, point.distance(
                 point({latitude: $lat, longitude: $lon}),
                 point({latitude: s.latitude, longitude: s.longitude})

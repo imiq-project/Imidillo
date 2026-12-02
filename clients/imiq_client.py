@@ -10,6 +10,12 @@ personalisation, so every request sends a fixed NEUTRAL passport whose beliefs
 unlock all modes, and the per-agent ranking fields (rank / utility /
 dimension_scores) are ignored — only each mode's summary is read.
 
+The CAR summary is door-to-door: the router adds a flat allowance (480 s when
+probed 2026-12) for getting to the car and parking on top of the driving leg.
+A 470 m drive therefore came back as "9 min", which read as a wrong answer.
+The driving leg's own duration is reported as the driving time, the summary
+as `door_to_door_seconds`.
+
 Known API limits (probed 2026-06-11):
   * Modes returned: car, bike, foot. `foot` is omitted by the router beyond
     roughly ~3 km — reported here as available=False with a reason.
@@ -24,6 +30,7 @@ GeoJSON ordering pitfalls).
 
 from __future__ import annotations
 
+import sys
 import threading
 import time
 from typing import Any, Dict, Optional
@@ -49,6 +56,12 @@ _MODE_MAP = {"foot": "walking", "bike": "cycling", "car": "driving"}
 
 _RETRY_ATTEMPTS = 3
 _RETRY_WAITS = (0.5, 1.0)
+
+# The router's public address. When the configured address cannot be reached
+# at all (connection refused / DNS), the client switches to this one and stays
+# there: a stale IMIQ_ROUTING_URL in .env used to make EVERY walking, cycling
+# and driving answer fail with "route service unavailable".
+PUBLIC_ROUTING_URL = "https://imiq-public.et.uni-magdeburg.de/api/routing"
 
 _SHARED_TIMEOUT = httpx.Timeout(connect=5.0, read=30.0, write=10.0, pool=5.0)
 _SHARED_LIMITS = httpx.Limits(max_keepalive_connections=10, max_connections=20)
@@ -85,7 +98,21 @@ def _fmt_duration(duration_s: float) -> str:
         hours = int(duration_s // 3600)
         mins = int((duration_s % 3600) // 60)
         return f"{hours}h {mins}min"
-    return f"{int(duration_s // 60)} min"
+    return f"{max(1, int(duration_s // 60))} min"
+
+
+def _leg_seconds(route: dict, mode_key: str) -> Optional[float]:
+    """Total duration of a route's legs travelled in `mode_key`, or None when
+    the legs are missing or carry no usable durations."""
+    total = 0.0
+    for leg in route.get("legs") or []:
+        if not isinstance(leg, dict) or leg.get("mode") != mode_key:
+            continue
+        dur = leg.get("duration_seconds")
+        if not isinstance(dur, (int, float)) or dur <= 0:
+            return None
+        total += dur
+    return total or None
 
 
 class _TTLCache:
@@ -120,8 +147,10 @@ class IMIQRoutingClient:
     _shared_client: Optional[httpx.Client] = None
     _shared_lock = threading.Lock()
 
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, fallback_url: Optional[str] = PUBLIC_ROUTING_URL):
         self.base_url = base_url.rstrip("/")
+        fallback = (fallback_url or "").rstrip("/")
+        self.fallback_url = fallback if fallback and fallback != self.base_url else None
 
     @classmethod
     def _client(cls) -> httpx.Client:
@@ -135,12 +164,24 @@ class IMIQRoutingClient:
             return cls._shared_client
 
     def _post_ranked_routes(self, payload: dict) -> Optional[dict]:
-        url = f"{self.base_url}/ranked-routes"
+        result = self._post_to(self.base_url, payload,
+                               attempts=1 if self.fallback_url else _RETRY_ATTEMPTS)
+        if self.fallback_url and (result or {}).get("_unreachable"):
+            second = self._post_to(self.fallback_url, payload, attempts=_RETRY_ATTEMPTS)
+            if not (second or {}).get("_unreachable"):
+                print(f"[IMIQ] routing host {self.base_url} is unreachable; "
+                      f"using {self.fallback_url} from now on", file=sys.stderr, flush=True)
+                self.base_url, self.fallback_url = self.fallback_url, None
+                return second
+        return result
+
+    def _post_to(self, base_url: str, payload: dict, attempts: int) -> Optional[dict]:
+        url = f"{base_url}/ranked-routes"
         last_exc: Optional[BaseException] = None
-        for i in range(_RETRY_ATTEMPTS):
+        for i in range(attempts):
             try:
                 resp = self._client().post(url, json=payload)
-                if 500 <= resp.status_code < 600 and i < _RETRY_ATTEMPTS - 1:
+                if 500 <= resp.status_code < 600 and i < attempts - 1:
                     time.sleep(_RETRY_WAITS[i])
                     continue
                 if resp.status_code != 200:
@@ -150,12 +191,12 @@ class IMIQRoutingClient:
                 return {"_error": "IMIQ routing request timed out"}
             except httpx.TransportError as exc:
                 last_exc = exc
-                if i < _RETRY_ATTEMPTS - 1:
+                if i < attempts - 1:
                     time.sleep(_RETRY_WAITS[i])
                     continue
             except Exception as exc:  # noqa: BLE001 — invalid JSON etc.
                 return {"_error": f"IMIQ routing failed: {exc}"}
-        return {"_error": f"IMIQ routing unreachable: {last_exc}"}
+        return {"_error": f"IMIQ routing unreachable: {last_exc}", "_unreachable": True}
 
     def ranked_routes(self, start: Coordinates, end: Coordinates) -> Dict[str, Any]:
         """All road modes between two points in ONE call.
@@ -211,6 +252,16 @@ class IMIQRoutingClient:
                 "duration_seconds": dur,
                 "source": "imiq",
             }
+            if mode == "driving":
+                # Summary = driving + a flat access/parking allowance (see the
+                # module docstring). Report the time at the wheel as the
+                # duration and keep the router's figure alongside.
+                wheel = _leg_seconds(rt, "car")
+                if wheel is not None and wheel < dur - 30:
+                    routes[mode]["duration"] = _fmt_duration(wheel)
+                    routes[mode]["duration_seconds"] = wheel
+                    routes[mode]["door_to_door"] = _fmt_duration(dur)
+                    routes[mode]["door_to_door_seconds"] = dur
             # Geometry pass-through: the API doesn't return route geometry
             # today (2026-06), but GraphHopper computes it — if the IMIQ team
             # exposes it (encoded polyline or GeoJSON under `geometry` /

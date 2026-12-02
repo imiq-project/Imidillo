@@ -6,7 +6,7 @@ Layout:
     cache_check ──hit──→ END
         │ miss
         ▼
-    single_agent (GPT-5.4 with all 15 tools)
+    single_agent (GPT-5.4 with every MCP tool)
         │
         ▼
     cache_store ──→ END

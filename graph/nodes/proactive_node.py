@@ -1,19 +1,20 @@
 """
 Proactive context bridge node (single-agent, location-triggered).
 
-When the user shares a location, proactively pull nearby live conditions
-(weather, parking, traffic) by coordinates and inject a compact, freshness-
-tagged context line so the gpt-5.4 agent can surface them without being asked.
+When the user shares a location, check the live weather near them and tell the
+agent about it ONLY when it is the kind of thing a person would bring up
+unasked: it is raining, it is freezing, it is very hot. On an ordinary day the
+node adds nothing.
 
-Adapted from the recovered multi-agent `proactive_node`:
-- TomTom branch dropped (client removed; traffic now from FIWARE).
-- Gating simplified: fire when `user_location` is present (the "on location"
-  trigger) instead of the old multi-agent `agents_to_call` signal.
-- Coords-native: fetches the nearest sensor of each type via the FIWARE client
-  directly, so it works from raw GPS without a name lookup.
+It used to inject the temperature, the nearest garage's free spaces and a
+traffic band into every turn of a located user, and the agent repeated them —
+"it's cold but dry, around 3 °C" on the way to a supermarket 400 m away.
+Parking and traffic are now reported by the route tools, for the route and
+mode they apply to (mcp_servers/_conditions.py holds the shared thresholds).
 
-Every branch is best-effort with a hard per-branch timeout: a slow or missing
-sensor must never block or fail the agent turn.
+Coords-native: the nearest station comes straight from the FIWARE client, so
+it works from raw GPS without a name lookup. Best-effort with a hard timeout:
+a slow or missing sensor must never block or fail the agent turn.
 """
 
 from __future__ import annotations
@@ -21,8 +22,15 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 
+from mcp_servers._conditions import FREEZING_C, HOT_C
+
 _BRANCH_TIMEOUT_SECONDS = 3.0
-_RADIUS_M = 800
+# The city has a couple of weather stations; conditions are near-uniform at
+# this scale, so reach far enough to always find one.
+_WEATHER_RADIUS_M = 6000
+
+# The stations name their rain attributes differently (see routing_server).
+_RAIN_RATE_KEYS = ("precipitation", "rainIntensity", "rain")
 
 
 def _to_float(value):
@@ -45,21 +53,22 @@ def _coords(user_location):
     return _to_float(lat), _to_float(lon)
 
 
+def notable_weather(entity: dict) -> list[str]:
+    """The weather facts worth volunteering, from one Weather entity."""
+    bits: list[str] = []
+    if any((_to_float(entity.get(k)) or 0) > 0 for k in _RAIN_RATE_KEYS):
+        bits.append("it is raining right now")
+    temp = _to_float(entity.get("temperature"))
+    if temp is not None:
+        if temp <= FREEZING_C:
+            bits.append(f"it is freezing ({temp:.0f} °C), paths may be icy")
+        elif temp >= HOT_C:
+            bits.append(f"it is very hot ({temp:.0f} °C)")
+    return bits
+
+
 def create_proactive_node(fiware_client):
     """Create the proactive context-bridge node bound to the FIWARE client."""
-
-    async def _nearest(lat, lon, sensor_type):
-        try:
-            return await asyncio.wait_for(
-                fiware_client.aquery_sensor_by_coordinates(
-                    latitude=lat, longitude=lon, sensor_type=sensor_type, radius=_RADIUS_M,
-                ),
-                timeout=_BRANCH_TIMEOUT_SECONDS,
-            )
-        except Exception:
-            # Out-of-bounds coords, timeout, or transport error — proactive
-            # failures are silent by design.
-            return None
 
     async def proactive_node(state: dict) -> dict:
         if fiware_client is None:
@@ -68,49 +77,30 @@ def create_proactive_node(fiware_client):
         if lat is None or lon is None:
             return {}
 
-        weather, parking, traffic = await asyncio.gather(
-            _nearest(lat, lon, "Weather"),
-            _nearest(lat, lon, "Parking"),
-            _nearest(lat, lon, "Traffic"),
-        )
+        try:
+            weather = await asyncio.wait_for(
+                fiware_client.aquery_sensor_by_coordinates(
+                    latitude=lat, longitude=lon, sensor_type="Weather",
+                    radius=_WEATHER_RADIUS_M,
+                ),
+                timeout=_BRANCH_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            # Out-of-bounds coords, timeout, or transport error — proactive
+            # failures are silent by design.
+            return {}
 
-        bits: list[str] = []
-
-        if isinstance(weather, dict) and weather.get("success"):
-            e = weather.get("entity", {})
-            temp = _to_float(e.get("temperature"))
-            if temp is not None:
-                rain = _to_float(e.get("precipitation"))
-                suffix = " (rain)" if (rain is not None and rain > 0) else ""
-                bits.append(f"weather ~{temp:.0f}°C{suffix}")
-
-        if isinstance(parking, dict) and parking.get("success"):
-            e = parking.get("entity", {})
-            free = e.get("freeSpots")
-            if free is None:
-                free = e.get("freeParkingSpaces")
-            if free is not None:
-                name = (e.get("name") or e.get("id") or "nearest lot")
-                bits.append(f"parking '{name}': {free} free")
-
-        if isinstance(traffic, dict) and traffic.get("success"):
-            e = traffic.get("entity", {})
-            avg = _to_float(e.get("avgSpeed"))
-            lim = _to_float(e.get("speedLimit"))
-            if avg is not None and lim:
-                ratio = avg / lim
-                band = "heavy" if ratio < 0.5 else ("moderate" if ratio < 0.75 else "clear")
-                if band != "clear":
-                    road = str(e.get("id", "nearby")).replace("Traffic:", "")
-                    bits.append(f"traffic {band} on {road}")
-
+        if not (isinstance(weather, dict) and weather.get("success")):
+            return {}
+        bits = notable_weather(weather.get("entity") or {})
         if not bits:
             return {}
 
         ctx = (
-            f"PROACTIVE NEARBY CONTEXT (live, fetched {_iso_now()}; the user is "
-            f"at lat={lat:.5f}, lon={lon:.5f}). Mention only what's relevant to "
-            f"their question, naturally: " + "; ".join(bits) + "."
+            f"NOTABLE WEATHER where the user is (live, fetched {_iso_now()}): "
+            + "; ".join(bits)
+            + ". Bring it up only where it matters for what they asked "
+              "(going somewhere, being outside) — never on an unrelated question."
         )
         print(f"[PROACTIVE] {ctx}")
         return {"proactive_context": ctx}
