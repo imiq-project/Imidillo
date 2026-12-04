@@ -1511,6 +1511,56 @@
 .db-live-chip.db-live-warn { color: #c2410c; background: #fff7ed; border-color: #fed7aa; }
 .db-live-chip.db-live-bad  { color: #b91c1c; background: #fef2f2; border-color: #fecaca; }
 
+/* ---- The other ways of a route answer, folded into one row of buttons ---- */
+.db-alt-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+.db-alt-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: #6b7280;
+    margin-right: 2px;
+}
+.db-alt-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 11px;
+    border-radius: 999px;
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #374151;
+    background: #fff;
+    border: 1px solid #e5e7eb;
+    cursor: pointer;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    transition: background 0.2s, border-color 0.2s, color 0.2s;
+}
+.db-alt-chip:hover { border-color: var(--db-primary); }
+.db-alt-chip:focus-visible { outline: 2px solid var(--db-primary); outline-offset: 2px; }
+.db-alt-chip.db-alt-on {
+    color: var(--db-primary);
+    background: #fdf2f8;
+    border-color: var(--db-primary);
+}
+/* a way with something to know right now (rain, a full garage): a small dot */
+.db-alt-chip.db-alt-warn::after {
+    content: '';
+    width: 6px; height: 6px;
+    border-radius: 50%;
+    background: #f59e0b;
+    flex-shrink: 0;
+}
+.db-alt-slot:empty { display: none; }
+@media (max-width: 480px) {
+    .db-alt-chip { padding: 8px 12px; font-size: 12.5px; }
+}
+
 /* ---- Reduced motion: kill all continuous animations ---- */
 @media (prefers-reduced-motion: reduce) {
     .avatar-inner,
@@ -1749,6 +1799,21 @@
 .dashbot-dark .db-live-chip.db-live-warn { color: #fdba74; background: rgba(251, 146, 60, 0.12); border-color: rgba(251, 146, 60, 0.28); }
 .dashbot-dark .db-live-chip.db-live-bad  { color: #fca5a5; background: rgba(248, 113, 113, 0.12); border-color: rgba(248, 113, 113, 0.28); }
 
+/* The folded other ways on dark */
+.dashbot-dark .db-alt-label { color: #a39fb5; }
+.dashbot-dark .db-alt-chip {
+    color: #e2def0;
+    background: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.12);
+}
+.dashbot-dark .db-alt-chip:hover { border-color: var(--db-accent); }
+.dashbot-dark .db-alt-chip:focus-visible { outline-color: var(--db-accent); }
+.dashbot-dark .db-alt-chip.db-alt-on {
+    color: #fff;
+    background: rgba(139, 108, 255, 0.22);
+    border-color: var(--db-accent);
+}
+
 /* ============================================================================
    Speaking mode — voice only. The chat panel slides away and only the AVATAR
    stays in the screen corner: HOLD it to talk, release to send, the answer is
@@ -1850,6 +1915,32 @@
 @keyframes db-voice-glow {
     0%, 100% { box-shadow: 0 0 6px 0 rgba(122, 0, 63, 0.3); }
     50%      { box-shadow: 0 0 22px 2px rgba(122, 0, 63, 0.5); }
+}
+
+/* ---- Animated avatar (Lottie): one layer per clip, the visible one fades in.
+   Once the clips have loaded the PNG and its CSS bob give way to the
+   animation's own motion (the JS never loads it under reduced motion). ---- */
+.dashbot-speakmode .dashbot-voice-avatar.db-lottie-on,
+.dashbot-speakmode.state-speaking .dashbot-voice-avatar.db-lottie-on {
+    background-image: none;
+    animation: none;
+}
+.db-lottie {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transition: opacity 0.18s linear;
+}
+.db-lottie.on { opacity: 1; }
+.db-lottie.db-lottie-cut { transition: none; }
+/* The listening hold is a still pose: a slow breath, feet planted, keeps it alive */
+.dashbot-speakmode .dashbot-voice-avatar.db-lottie-on.db-lottie-hold {
+    animation: db-hold-breathe 3.6s ease-in-out infinite;
+    transform-origin: 50% 92%;
+}
+@keyframes db-hold-breathe {
+    0%, 100% { transform: none; }
+    50%      { transform: translateY(-1px) scale(1.02); }
 }
 
 /* ---- Pills: Keyboard (exit) above, state hint below — legible on any tile style ---- */

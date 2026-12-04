@@ -1,0 +1,4 @@
+# Web crawlers only (offline tooling) — the running app does not need these.
+# httpx comes from the main requirements.txt.
+trafilatura>=1.6
+beautifulsoup4>=4.12

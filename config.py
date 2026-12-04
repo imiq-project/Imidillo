@@ -233,6 +233,34 @@ SESSION_STORE_PATH = (str((Path(__file__).parent / _session_store_path).resolve(
 
 
 # ---------------------------------------------------------------------------
+# Live departure times for tram/bus answers (clients/departures_client.py).
+# The provider is Transitous (https://transitous.org), a free community API.
+# Its usage policy requires every request to identify the application, so the
+# feature is OFF until DEPARTURES_USER_AGENT is set to
+#     "<application name>/<version> (<e-mail address or website URL>)"
+# It also requires: an open-source, non-commercial project; light use; and a
+# visible link to https://transitous.org/sources/ where times are shown (the
+# transit card does that). Read https://transitous.org/api/ before enabling.
+# DEPARTURES_PROVIDER="" switches the feature off regardless.
+# ---------------------------------------------------------------------------
+DEPARTURES_PROVIDER = _env("DEPARTURES_PROVIDER", "transitous")
+DEPARTURES_URL = _env("DEPARTURES_URL", "https://api.transitous.org")
+DEPARTURES_USER_AGENT = _env("DEPARTURES_USER_AGENT", "")
+DEPARTURES_TIMEOUT = _parse_float(_env("DEPARTURES_TIMEOUT", "1.5"), 1.5)       # seconds per lookup
+DEPARTURES_CACHE_TTL = _parse_float(_env("DEPARTURES_CACHE_TTL", "45"), 45.0)   # seconds
+# The same service also plans the whole trip (which line, where to change, when
+# to leave). When on, a tram/bus route is taken from it and the graph's own
+# route is only the fallback; "false" keeps the graph route and merely attaches
+# departure times to it.
+DEPARTURES_PLAN_ROUTES = _parse_bool(_env("DEPARTURES_PLAN_ROUTES", "true"))
+DEPARTURES_PLAN_TIMEOUT = _parse_float(_env("DEPARTURES_PLAN_TIMEOUT", "3.0"), 3.0)   # seconds
+# Vehicles a planned trip may use (the service's mode names, comma-separated).
+# Trams and buses are what the rest of the assistant knows; add e.g.
+# SUBURBAN,REGIONAL_RAIL to let it use trains inside the city too.
+DEPARTURES_PLAN_MODES = _env("DEPARTURES_PLAN_MODES", "TRAM,BUS")
+
+
+# ---------------------------------------------------------------------------
 # Optional infrastructure
 # ---------------------------------------------------------------------------
 # Distributed rate limiter backend (optional; falls back to in-memory if empty)

@@ -14,6 +14,12 @@ So the routing server now hands the agent, per mode:
 
   conditions   the notable facts ONLY — the key is absent when there is
                nothing worth saying, which is the usual case
+  when_comparing   a reading that is no news on its own but a fair ARGUMENT
+               when the agent weighs this mode against another one ("a
+               23-minute walk, and it is only 7 °C" / "it is dry and 18 °C,
+               just walk"). Handed over only when the agent asked for it
+               (`comparing=true`: the user named no mode and it is choosing
+               the way) — a walk the user asked for gets no temperature
   details      the plain readings, and only when the agent asked the tool for
                them (`details="parking"` / `"weather"`) because the USER asked
                ("where do I park?", "what's the weather like for the ride?")
@@ -40,6 +46,15 @@ WINDY = 25.0             # station wind speed; reads as windy in km/h and cannot
                          # false-fire if a station reports m/s
 SHORT_LEG_S = 5 * 60     # a walk or ride shorter than this: only rain matters
 LONG_WALK_S = 15 * 60    # from here on, cold matters for walking too
+# The softer band: not worth a remark on its own, but an argument when ways are
+# weighed against each other (see weather_arguments).
+COOL_C = 8.0             # above COLD_C up to here: cool for a long walk or a ride
+MILD_LOW_C = 15.0        # dry and between these two: pleasant to be outside.
+MILD_HIGH_C = 25.0       # In between (9-14 °C) the weather argues for nothing.
+MILD_WALK_S = 10 * 60    # a shorter walk is decided by its length, not the weather
+# When the agent chooses the way itself, the car is in the running only on a
+# trip too long to walk; below this its traffic and parking are nobody's news.
+CAR_CONTENDER_WALK_S = 30 * 60
 PARKING_NEAR_M = 800     # a garage farther than this is not "at the destination"
 PARKING_TIGHT_FREE = 10  # fewer free spaces than this ...
 PARKING_TIGHT_SHARE = 0.05   # ... or less than this share of capacity = "almost full"
@@ -142,6 +157,35 @@ def weather_conditions(mode: str, duration_s, weather) -> list[dict]:
     return out
 
 
+def weather_arguments(mode: str, duration_s, weather) -> list[dict]:
+    """Weather that is no news on its own but a fair ARGUMENT when walking or
+    cycling is weighed against another way: cool (for the tram), or dry and
+    mild (for the walk or the ride).
+
+    At most one entry. Empty when `weather_conditions` already has something
+    to say for this leg (rain, cold, heat, wind are said anyway), when the leg
+    is too short for the weather to decide anything, and on an in-between day,
+    which argues for nothing."""
+    if mode not in ("walking", "cycling"):
+        return []
+    if not isinstance(weather, dict) or not weather.get("found"):
+        return []
+    if weather_conditions(mode, duration_s, weather):
+        return []
+    dur = _num(duration_s) or 0.0
+    temp = _num(weather.get("temperature"))
+    if temp is None or dur < SHORT_LEG_S:
+        return []
+    if COLD_C < temp <= COOL_C and (mode == "cycling" or dur >= LONG_WALK_S):
+        return [{"kind": "cool", "note": f"Cool: {_temp_text(temp)}."}]
+    # "Dry" is a claim: it needs a station that measures rain, not one that is
+    # silent about it (rain it does report was ruled out above, as a condition).
+    if (MILD_LOW_C <= temp <= MILD_HIGH_C and weather.get("rain_known")
+            and (mode == "cycling" or dur >= MILD_WALK_S)):
+        return [{"kind": "mild", "note": f"Dry and mild: {_temp_text(temp)}."}]
+    return []
+
+
 def air_conditions(mode: str, duration_s, air) -> list[dict]:
     """Air quality is notable only when it is POOR, and only for a leg long
     enough to breathe it (walking/cycling, more than a few minutes)."""
@@ -241,6 +285,53 @@ def mode_conditions(mode: str, duration_s, *, weather=None, air=None,
     if mode == "driving":
         return traffic_conditions(traffic) + parking_conditions(parking)
     return weather_conditions(mode, duration_s, weather) + air_conditions(mode, duration_s, air)
+
+
+def mode_arguments(mode: str, duration_s, *, weather=None) -> list[dict]:
+    """What may be used as an argument when this mode is weighed against
+    another one, on top of its `mode_conditions`. Nothing for driving: its
+    arguments (a full garage, a crawling stretch) are conditions already."""
+    return weather_arguments(mode, duration_s, weather)
+
+
+_MODE_WORDS = {
+    "walking": ("walking", "walk", "foot", "on foot", "zu fuß", "zu fuss", "laufen"),
+    "cycling": ("cycling", "cycle", "bike", "bicycle", "fahrrad", "rad"),
+    "driving": ("driving", "drive", "car", "auto"),
+}
+
+
+def normalize_mode(value) -> str:
+    """'walking' | 'cycling' | 'driving' for what the agent passed as the mode
+    the user named, or '' (no mode named / not a road mode)."""
+    word = str(value or "").strip().lower()
+    for mode, words in _MODE_WORDS.items():
+        if word in words:
+            return mode
+    return ""
+
+
+def conditions_visible(mode: str, *, asked_mode: str = "", comparing: bool = False,
+                       walking_s=None) -> bool:
+    """Does the agent get to SEE this mode's live conditions?
+
+    A condition the agent can read is a condition it will say: told not to
+    mention the car on a bike question, it still reported the full garage and
+    the slow street (2026-12-03). So a mode's conditions are handed over only
+    when that mode can be part of the answer:
+
+      * the user named a mode  -> that mode's conditions only
+      * the agent is choosing  -> walking and cycling always; the car only on
+        a trip too long to walk, where it is a real alternative
+      * otherwise (all options asked for, older callers) -> every mode
+
+    The route cards are not affected: they get the kinds through `_map`."""
+    if asked_mode:
+        return mode == asked_mode
+    if comparing and mode == "driving":
+        walk = _num(walking_s)
+        return walk is None or walk >= CAR_CONTENDER_WALK_S
+    return True
 
 
 def weather_brief(weather) -> Optional[str]:

@@ -19,7 +19,7 @@ from fastmcp import FastMCP
 from neo4j import GraphDatabase, Query, READ_ACCESS
 
 from config import (
-    NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, NEO4J_DATABASE,
+    NEO4J_URI, NEO4J_USERNAME, NEO4J_PASSWORD, NEO4J_DATABASE, DEPARTURES_PLAN_ROUTES,
 )
 from mcp_servers._place_resolver import (
     _MIN_SIMILARITY,
@@ -33,6 +33,18 @@ from mcp_servers._place_resolver import (
     resolve_place_candidates,
 )
 from mcp_servers._traffic_helpers import haversine_m
+from mcp_servers._departures import (
+    Leg, StopRef, best_confirmed, clock, departure_board, plan_departures, unusable_line,
+)
+from mcp_servers._trip_plan import (
+    SHORT_WALK_S, choose_trip, merge_trips, needs_short_walk_lookup, route_from_trip,
+)
+from clients.departures_client import build_provider
+from datetime import datetime, timezone
+
+# Real departure times (timetable + live delays) for transit answers; None
+# when switched off — every use then falls back to the distance estimate.
+_departures = build_provider()
 from mcp_servers._geocode import (
     geocode_fallback_candidates,
     looks_like_street_address,
@@ -809,9 +821,11 @@ def _served_stop(endpoint: dict) -> None:
                                     "walk_m": (ns.get("walk_m") or 0) + (r["walk_m"] or 0)}
 
 
-def _best_path_in_memory(origins: list, targets: list) -> dict | None:
+def _best_path_in_memory(origins: list, targets: list, avoid_lines=frozenset()) -> dict | None:
     """Cheapest ride from any of `origins` to any of `targets`:
-    {"stops", "lines", "directions", "len"} or None (no network / no path)."""
+    {"stops", "lines", "directions", "len"} or None (no network / no path).
+    Lines in `avoid_lines` are not used (the live timetable showed them as not
+    running right now)."""
     adj = _transit_net()
     if not adj:
         return None
@@ -836,6 +850,8 @@ def _best_path_in_memory(origins: list, targets: list) -> dict | None:
             end = (stop, line)
             break
         for nxt, ln, direction in adj.get(stop, ()):
+            if ln in avoid_lines:
+                continue
             ncost = cost + 1 + (_TRANSFER_PENALTY if line is not None and ln != line else 0)
             key = (nxt, ln)
             if ncost < best.get(key, float("inf")):
@@ -1018,7 +1034,7 @@ _STOP_SEARCH_Q = """
     CALL db.index.fulltext.queryNodes('stop_fts', $fts) YIELD node AS s, score
     RETURN s.name AS name, coalesce(s.aliases, []) AS aliases, s.lines AS lines,
            s.latitude AS lat, s.longitude AS lon, s.district AS district,
-           s.wheelchair_accessible AS wheelchair, score
+           s.wheelchair_accessible AS wheelchair, s.dhid AS dhid, score
     ORDER BY score DESC LIMIT 8
 """
 
@@ -1030,6 +1046,27 @@ _LINE_ROUTES_Q = """
 _STOP_FILLER_RE = re.compile(
     r"\b(?:haltestelle|stra(?:ss|ß)enbahnhaltestelle|bushaltestelle|tram stop|bus stop|stop|station)\b",
     re.IGNORECASE)
+
+
+def _find_stops(query: str) -> list:
+    """Stop records matching a stop NAME, best first (the name-similarity gate
+    of the place resolver; weak fuzzy hits are dropped next to a near-exact
+    one). [] when nothing matches. Raises on a database error."""
+    search = " ".join(_STOP_FILLER_RE.sub(" ", query or "").split())
+    if not search:
+        return []
+    escaped = _lucene_escape(search)
+    fts = f"{escaped}~1 {escaped}^2" if len(search) >= 4 else escaped
+    rows = _run_read(_STOP_SEARCH_Q, {"fts": fts}, timeout=6.0)
+    scored = []
+    for row in rows:
+        sim = name_similarity(search, row.get("name") or "", row.get("aliases") or [])
+        if sim >= _MIN_SIMILARITY:
+            scored.append((sim, row))
+    if any(sim >= _STRONG_SIMILARITY for sim, _ in scored):
+        scored = [(sim, row) for sim, row in scored if sim >= _STRONG_SIMILARITY]
+    scored.sort(key=lambda t: -t[0])
+    return [row for _, row in scored]
 
 
 @mcp.tool()
@@ -1051,31 +1088,19 @@ def get_stop(query: str) -> str:
         district, latitude, longitude}], line_routes: {line: where it runs}}
         or {found: false}.
     """
-    search = " ".join(_STOP_FILLER_RE.sub(" ", query or "").split())
-    if not search:
+    if not (query or "").strip():
         return json.dumps({"found": False, "error": "empty query"})
-    escaped = _lucene_escape(search)
-    fts = f"{escaped}~1 {escaped}^2" if len(search) >= 4 else escaped
     try:
-        rows = _run_read(_STOP_SEARCH_Q, {"fts": fts}, timeout=6.0)
+        matches = _find_stops(query)
     except Exception as e:
         return json.dumps({"found": False, "error": f"stop lookup failed: {e}"})
-
-    scored = []
-    for row in rows:
-        sim = name_similarity(search, row.get("name") or "", row.get("aliases") or [])
-        if sim >= _MIN_SIMILARITY:
-            scored.append((sim, row))
-    if any(sim >= _STRONG_SIMILARITY for sim, _ in scored):
-        scored = [(sim, row) for sim, row in scored if sim >= _STRONG_SIMILARITY]
-    if not scored:
+    if not matches:
         return json.dumps({"found": False, "query": query,
                            "hint": "No stop with that name. Try the German stop name, or look "
                                    "the place up with find_transit_route / get_building."})
-    scored.sort(key=lambda t: -t[0])
 
     stops, covered = [], set()
-    for _, row in scored[:4]:
+    for row in matches[:4]:
         name = row["name"]
         if name in covered:
             continue   # already listed as the same stop under its other name
@@ -1114,6 +1139,60 @@ def get_stop(query: str) -> str:
     return json.dumps(out, indent=2, ensure_ascii=False, default=str)
 
 
+@mcp.tool()
+def get_departures(stop: str, line: str = "", limit: int = 6) -> str:
+    """The next REAL departures from a tram/bus stop: timetable plus live delays.
+
+    Use this when the user asks WHEN something leaves — "when is the next tram
+    from Hasselbachplatz?", "wann fährt die 2 an der Unibibliothek?". Route
+    questions do not need it: `find_transit_route` already carries the next
+    departures of the route it found.
+
+    Args:
+        stop: the stop's name, e.g. "Hasselbachplatz", "Universitätsbibliothek".
+        line: optional, e.g. "Tram 2" or "Bus 73" — only that line.
+        limit: how many rows (one per line and destination), default 6.
+
+    Returns:
+        JSON {available: true, stop, as_of, departures: [{line, toward, time,
+        in_minutes, delay_minutes?, platform?, then?}], source, source_url}.
+        Times are local (Europe/Berlin); `then` is the following departure of
+        the same line and destination. {available: false, note} when live
+        departure times cannot be had right now — then say so; never invent a
+        time.
+    """
+    if _departures is None:
+        return json.dumps({"available": False,
+                           "note": "Live departure times are not switched on in this installation. "
+                                   "Say that you can't see departure times; don't invent any."})
+    try:
+        matches = _find_stops(stop)
+    except Exception as e:
+        return json.dumps({"available": False, "note": f"Stop lookup failed: {e}"})
+    if not matches:
+        return json.dumps({"available": False, "found": False, "stop": stop,
+                           "note": "No stop with that name. Try the German stop name."})
+    # Same-named platforms ("Hauptbahnhof") are separate stops: board for each, best match first.
+    boards, now = [], datetime.now(timezone.utc)
+    for row in matches[:2]:
+        ref = StopRef(row["name"], row.get("lat"), row.get("lon"), row.get("dhid"))
+        rows = departure_board(_departures, ref, now=now, line=line, limit=limit)
+        if rows is None:
+            return json.dumps({"available": False,
+                               "note": "The departure service did not answer just now. Say that live "
+                                       "departure times are unavailable at the moment; don't invent any."})
+        boards.append({"stop": row["name"], "latitude": row.get("lat"), "longitude": row.get("lon"),
+                       "departures": rows})
+    out = {"available": True, "as_of": clock(now), **boards[0],
+           "source": _departures.name, "source_url": _departures.attribution_url}
+    if len(boards) > 1 and boards[1]["departures"]:
+        out["other_stop_with_this_name"] = boards[1]
+    if not boards[0]["departures"]:
+        out["note"] = ("Nothing leaves this stop in the next 90 minutes"
+                       + (f" on {line}" if line else "") + ".")
+    return json.dumps(out, indent=2, ensure_ascii=False, default=str)
+
+
 # ---------------------------------------------------------------------------
 # Transit time ESTIMATE. The graph has the network (stops, lines, order) but no
 # timetable, so a transit answer had no minutes at all and could not be weighed
@@ -1135,8 +1214,109 @@ _TRANSFER_ALLOWANCE_S = 300  # change platform + wait for the connection
 
 _STOP_COORDS_Q = """
     MATCH (s:Stop) WHERE s.name IN $names
-    RETURN s.name AS name, s.latitude AS lat, s.longitude AS lon
+    RETURN s.name AS name, s.latitude AS lat, s.longitude AS lon, s.dhid AS dhid
 """
+
+# How long a route answer may wait for departure times in total (seconds):
+# the first lookup is bounded by the provider's own timeout; connections after
+# a change are only followed, and another route is only tried, while this
+# budget lasts.
+_DEPARTURES_BUDGET_S = 3.0
+_REPLAN_TRIES = 2            # other routes tried when the timetable shows a line as not usable now
+_REPLAN_NEEDS_S = 1.0        # ... and only with this much of the budget left
+
+
+def _live_departures(segments: list, origin_walk_m, dest_walk_m, deadline: float | None = None) -> dict | None:
+    """Real departure times for the route in `segments` (see
+    mcp_servers/_departures.py), or None — switched off, the service is
+    silent, or nothing catchable was found. Never raises."""
+    if _departures is None or not segments:
+        return None
+    try:
+        names = sorted({seg[k] for seg in segments for k in ("from", "to")})
+        rows = _run_read(_STOP_COORDS_Q, {"names": names}, timeout=6.0)
+        refs = {r["name"]: StopRef(r["name"], r.get("lat"), r.get("lon"), r.get("dhid")) for r in rows}
+        legs = [Leg(seg["line"], refs[seg["from"]], refs[seg["to"]]) for seg in segments]
+        return plan_departures(
+            _departures, legs, now=datetime.now(timezone.utc),
+            walk_to_first_s=float(origin_walk_m or 0) / _WALK_MPS,
+            walk_from_last_s=float(dest_walk_m or 0) / _WALK_MPS,
+            deadline=deadline if deadline is not None else time.monotonic() + _DEPARTURES_BUDGET_S)
+    except Exception as e:  # noqa: BLE001 - departure times are an extra, never a reason to fail a route
+        print(f"[DEPARTURES] not attached ({type(e).__name__}: {e})", file=sys.stderr)
+        return None
+
+
+# ---------------------------------------------------------------------------
+# The route from the timetable service's trip planner (mcp_servers/_trip_plan.py)
+# ---------------------------------------------------------------------------
+_DHID_NAMES_Q = """
+    MATCH (s:Stop) WHERE s.dhid IS NOT NULL
+    RETURN s.dhid AS dhid, s.name AS name, size(coalesce(s.lines, [])) AS n_lines
+"""
+_dhid_names_cache: dict = {"at": 0.0, "names": None}
+_SECOND_LOOKUP_WITHIN_S = 1.5     # the short-walk lookup is only made when the first one answered this fast
+
+
+def _stop_names_by_id() -> dict:
+    """{official stop id: the graph's name of that stop}, cached like the
+    network. Empty when it cannot be loaded — a planned route then simply
+    keeps the timetable's own stop names."""
+    now = time.monotonic()
+    with _net_lock:
+        if _dhid_names_cache["names"] is not None and now - _dhid_names_cache["at"] < _NET_TTL_S:
+            return _dhid_names_cache["names"]
+    try:
+        rows = _run_read(_DHID_NAMES_Q, timeout=8.0)
+    except Exception as e:  # noqa: BLE001
+        print(f"[TRANSIT] stop names by id not loaded ({type(e).__name__})", file=sys.stderr)
+        with _net_lock:
+            return _dhid_names_cache["names"] or {}
+    names: dict = {}
+    for r in sorted(rows, key=lambda r: (-(r.get("n_lines") or 0), r["name"])):   # a twin: the one with more lines
+        names.setdefault(r["dhid"], r["name"])
+    with _net_lock:
+        _dhid_names_cache["names"], _dhid_names_cache["at"] = names, now
+    return names
+
+
+def _planned_route(origin_r: dict, dest_r: dict) -> tuple:
+    """(route, service_answered). `route` is the trip the timetable service
+    plans between the two PLACES (door to door: it picks the stops), shaped by
+    `route_from_trip`; None when planning is off, the service is silent or it
+    knows no trip. `service_answered` is False only when the service could not
+    be reached — the caller then does not ask it again for departure times.
+    Never raises."""
+    plan = getattr(_departures, "trips", None) if DEPARTURES_PLAN_ROUTES else None
+    if plan is None:
+        return None, True
+    try:
+        coords = (origin_r.get("lat"), origin_r.get("lon"), dest_r.get("lat"), dest_r.get("lon"))
+        if any(c is None for c in coords):
+            return None, True
+        started = time.monotonic()
+        trips = plan(*coords)
+        if trips is None:
+            return None, False
+        trip = choose_trip(trips)
+        if trip is None:
+            return None, True
+        # A long walk in the chosen trip: also look at trips from nearer stops
+        # (the planner leaves those out when they are no faster) and choose
+        # again among all of them. Skipped when the first answer was slow.
+        if needs_short_walk_lookup(trip) and time.monotonic() - started < _SECOND_LOOKUP_WITHIN_S:
+            nearer = plan(*coords, max_walk_s=SHORT_WALK_S)
+            if nearer:
+                trips = merge_trips(trips, nearer)
+                trip = choose_trip(trips)
+        names = _stop_names_by_id()
+        return route_from_trip(trip, trips, now=datetime.now(timezone.utc),
+                               source=getattr(_departures, "name", "timetable"),
+                               source_url=getattr(_departures, "attribution_url", None),
+                               name_of=names.get), True
+    except Exception as e:  # noqa: BLE001 - the graph route is always there to fall back on
+        print(f"[DEPARTURES] planned route not used ({type(e).__name__}: {e})", file=sys.stderr)
+        return None, True
 
 
 def _minutes(seconds: float) -> int:
@@ -1299,6 +1479,39 @@ def _resolve_transit_decision(place_name: str, anchor=None) -> tuple:
     })
 
 
+def _segments_of(path: dict) -> tuple:
+    """(segments, transfer stops) of a path {"stops", "lines", "directions"?}:
+    one segment per stretch ridden on the same line."""
+    stop_names, lines_used = path["stops"], path["lines"]
+    hop_dirs = path.get("directions") or []
+    segments, transfers, seg_start = [], [], 0
+    for i in range(len(lines_used)):
+        is_last = (i == len(lines_used) - 1)
+        line_changes = not is_last and lines_used[i] != lines_used[i + 1]
+        if not (is_last or line_changes):
+            continue
+        seg_line, seg_to = lines_used[i], stop_names[i + 1]
+        # The terminal the vehicle is heading for: read off the edge the
+        # path actually uses, else looked up in the graph.
+        direction = (_terminal_of(hop_dirs[seg_start]) if seg_start < len(hop_dirs) else None) \
+            or _get_line_direction(seg_line, stop_names[seg_start], seg_to)
+        segments.append({
+            "line": seg_line,
+            "from": stop_names[seg_start],
+            "to": seg_to,
+            "direction": direction,
+            "stops": stop_names[seg_start:i + 2],
+            # Stops RIDDEN (boarding stop not counted): "ride 2 stops".
+            # It used to count the boarding stop too, so the card said 3
+            # where the answer text said 2.
+            "num_stops": i + 1 - seg_start,
+        })
+        if line_changes:
+            transfers.append(stop_names[i + 1])
+        seg_start = i + 1
+    return segments, transfers
+
+
 def _transit_endpoint(search_term: str, resolved: dict) -> dict:
     """Shape a resolve_place() result into the transit-route endpoint payload
     the UI card reads (search term + chosen stop + entity coords)."""
@@ -1315,6 +1528,7 @@ def _transit_endpoint(search_term: str, resolved: dict) -> dict:
         "stop_name": ns.get("name"),
         "stop_lat": ns.get("lat"),
         "stop_lon": ns.get("lon"),
+        **({"walk_minutes": ns["walk_minutes"]} if ns.get("walk_minutes") is not None else {}),
     }
 
 
@@ -1357,6 +1571,15 @@ def find_transit_route(origin: str, destination: str,
         distances, and `estimated_minutes` — an ESTIMATE from stop distances
         (ride + walks + an allowance per transfer), not a timetable, without
         the wait for the first vehicle.
+        When live departure times are available the result also carries
+        `departures`: the next REAL departures of the first line from the
+        boarding stop (`next`: local time, minutes from now, delay) and, when
+        every connection could be followed, `journey` with the real arrival
+        time. Absent = not available; then only the estimate may be used.
+        With `planned_by` the whole route comes from the live timetable (the
+        fastest real connection right now, door to door): segments then carry
+        their own `depart`/`arrive` times, and `then_walk` where a change
+        needs a walk to another stop.
     """
     _GERMAN_NAME_HINT = ("If this is an English description of a place, retry "
                          "with its German name (e.g. \"Foreigners' Office\" -> "
@@ -1422,7 +1645,28 @@ def find_transit_route(origin: str, destination: str,
             "message": "Origin and destination resolve to the same stop.",
         })
 
+    # First choice: the trip the timetable service plans between the two
+    # places — the fastest real connection right now, with the walks, the night
+    # lines and whatever else the graph does not know. The graph's own route
+    # below is the fallback (planning off, service silent, no trip known).
+    planned, service_answered = _planned_route(origin_r, dest_r)
+    if planned is not None:
+        for endpoint, stop in ((origin_r, planned.pop("board")), (dest_r, planned.pop("alight"))):
+            endpoint["nearest_stop"] = {"name": stop["name"], "lat": stop["lat"], "lon": stop["lon"],
+                                        "walk_m": stop["walk_m"], "walk_minutes": stop["walk_minutes"]}
+        result = {
+            "origin": _transit_endpoint(origin, origin_r),
+            "destination": _transit_endpoint(destination, dest_r),
+            "planned_by": "live timetable",
+            **planned,
+        }
+        if dest_r.get("alternatives"):
+            result["destination_alternatives"] = [
+                _candidate_payload(c) for c in dest_r["alternatives"]]
+        return json.dumps(result, indent=2, ensure_ascii=False, default=str)
+
     best_path = _best_path_in_memory(o_opts, d_opts)
+    from_network = best_path is not None
     if best_path is not None:
         used_o, used_d = best_path["stops"][0], best_path["stops"][-1]
     else:
@@ -1439,14 +1683,6 @@ def find_transit_route(origin: str, destination: str,
                     best_path, best_cost = path, cost
                     used_o, used_d = o_name, d_name
 
-    if best_path is not None:
-        for used, sibs, endpoint in ((used_o, o_sibs, origin_r), (used_d, d_sibs, dest_r)):
-            sib = next((s for s in sibs if s["name"] == used), None)
-            if sib:
-                endpoint["nearest_stop"] = {**endpoint["nearest_stop"], "name": sib["name"],
-                                            "lat": sib["lat"], "lon": sib["lon"]}
-        o, d = used_o, used_d
-
     if best_path is None:
         return json.dumps({
             "error": "No route found.",
@@ -1454,45 +1690,39 @@ def find_transit_route(origin: str, destination: str,
             "dest_stop": d,
         })
 
+    walk_o = origin_r["nearest_stop"].get("walk_m")
+    walk_d = dest_r["nearest_stop"].get("walk_m")
+    segments, transfers = _segments_of(best_path)
+    deadline = time.monotonic() + _DEPARTURES_BUDGET_S
+    # (a service that just failed to answer is not asked again for this route)
+    live = _live_departures(segments, walk_o, walk_d, deadline) if service_answered else None
+
+    # The cheapest route may use a line that is not running right now (a
+    # peak-hours line at noon, most lines late in the evening) or a leg the
+    # live timetable does not know. Then the next-best route without that line
+    # is tried, and taken when the timetable confirms it.
+    if from_network and unusable_line(live):
+        best_path, live, skipped = best_confirmed(
+            best_path, live,
+            alternative=lambda avoid: _best_path_in_memory(o_opts, d_opts, avoid),
+            plan_for=lambda path: _live_departures(_segments_of(path)[0], walk_o, walk_d, deadline),
+            max_tries=_REPLAN_TRIES,
+            may_continue=lambda: time.monotonic() < deadline - _REPLAN_NEEDS_S)
+        if skipped:
+            segments, transfers = _segments_of(best_path)
+            used_o, used_d = best_path["stops"][0], best_path["stops"][-1]
+            live["skipped_lines"] = list(skipped)
+            print(f"[DEPARTURES] route re-planned without {', '.join(skipped)} (not usable right now)",
+                  file=sys.stderr)
+
+    for used, sibs, endpoint in ((used_o, o_sibs, origin_r), (used_d, d_sibs, dest_r)):
+        sib = next((s for s in sibs if s["name"] == used), None)
+        if sib:
+            endpoint["nearest_stop"] = {**endpoint["nearest_stop"], "name": sib["name"],
+                                        "lat": sib["lat"], "lon": sib["lon"]}
+
     stop_names = best_path["stops"]
-    lines_used = best_path["lines"]
-
-    segments = []
-    transfers = []
-    seg_start = 0
-
-    for i in range(len(lines_used)):
-        is_last = (i == len(lines_used) - 1)
-        line_changes = not is_last and lines_used[i] != lines_used[i + 1]
-
-        if is_last or line_changes:
-            seg_line = lines_used[i]
-            seg_to = stop_names[i + 1]
-
-            # The terminal the vehicle is heading for: read off the edge the
-            # path actually uses, else looked up in the graph.
-            hop_dirs = best_path.get("directions") or []
-            direction = (_terminal_of(hop_dirs[seg_start]) if seg_start < len(hop_dirs) else None) \
-                or _get_line_direction(seg_line, stop_names[seg_start], seg_to)
-
-            segments.append({
-                "line": seg_line,
-                "from": stop_names[seg_start],
-                "to": seg_to,
-                "direction": direction,
-                "stops": stop_names[seg_start:i + 2],
-                # Stops RIDDEN (boarding stop not counted): "ride 2 stops".
-                # It used to count the boarding stop too, so the card said 3
-                # where the answer text said 2.
-                "num_stops": i + 1 - seg_start,
-            })
-            if line_changes:
-                transfers.append(stop_names[i + 1])
-            seg_start = i + 1
-
-    estimate = _estimate_minutes(segments,
-                                 origin_r["nearest_stop"].get("walk_m"),
-                                 dest_r["nearest_stop"].get("walk_m"))
+    estimate = _estimate_minutes(segments, walk_o, walk_d)
     result = {
         "origin": _transit_endpoint(origin, origin_r),
         "destination": _transit_endpoint(destination, dest_r),
@@ -1504,13 +1734,15 @@ def find_transit_route(origin: str, destination: str,
     }
     if estimate:
         result["estimated_minutes"] = estimate
+    if live:
+        result["departures"] = live
     # Destination runners-up only (an origin is never questioned — it's where
     # the user IS): lets the agent close with "there's also one in <district>".
     if dest_r.get("alternatives"):
         result["destination_alternatives"] = [
             _candidate_payload(c) for c in dest_r["alternatives"]]
 
-    return json.dumps(result, indent=2, default=str)
+    return json.dumps(result, indent=2, ensure_ascii=False, default=str)
 
 
 # ---------------------------------------------------------------------------

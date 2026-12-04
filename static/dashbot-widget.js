@@ -86,6 +86,15 @@ const T = {
         cStopsAlong: function (n) { return n + ' stop' + (n > 1 ? 's' : '') + ' along the way'; },
         cRide: function (n) { return 'ride ' + n + (n > 1 ? ' stops' : ' stop'); },
         cEstimate: 'estimated',
+        cInMin: function (n) { return n > 0 ? 'in ' + n + ' min' : 'now'; },
+        cThen: 'then', cArriveAt: 'arrive', cInclWait: 'incl. wait', cTimesBy: 'Times:',
+        cNoDeparture: function (n) { return 'No departure in the next ' + n + ' min'; },
+        cNotConfirmed: 'not confirmed by the live timetable',
+        cLeaveAt: 'leave', cTomorrow: 'tomorrow',
+        cWalkMin: function (n) { return n + ' min walk'; },
+        cWalkTo: function (n, stop) { return n + ' min walk to ' + stop; },
+        cWalkDist: function (d) { return d + ' walk'; },
+        cOtherWays: 'Other ways', cModeTransit: 'Tram/bus', cModeWalking: 'Walk', cModeCycling: 'Bike', cModeDriving: 'Car',
         route_walking: 'Walking route', route_cycling: 'Cycling route', route_driving: 'Driving route',
         cTrafficUnit: 'traffic', cTrafficClear: 'Clear traffic', cTrafficSlow: 'Slow traffic', cTrafficHeavy: 'Heavy traffic',
         cFree: 'free', cAirGood: 'Good air', cAirModerate: 'Moderate air', cAirPoor: 'Poor air',
@@ -160,6 +169,15 @@ const T = {
         cStopsAlong: function (n) { return n + (n > 1 ? ' Haltestellen' : ' Haltestelle') + ' unterwegs'; },
         cRide: function (n) { return n + (n > 1 ? ' Haltestellen' : ' Haltestelle') + ' fahren'; },
         cEstimate: 'geschätzt',
+        cInMin: function (n) { return n > 0 ? 'in ' + n + ' Min.' : 'jetzt'; },
+        cThen: 'dann', cArriveAt: 'Ankunft', cInclWait: 'inkl. Wartezeit', cTimesBy: 'Zeiten:',
+        cNoDeparture: function (n) { return 'Keine Abfahrt in den nächsten ' + n + ' Min.'; },
+        cNotConfirmed: 'im Live-Fahrplan nicht bestätigt',
+        cLeaveAt: 'losgehen', cTomorrow: 'morgen',
+        cWalkMin: function (n) { return n + ' Min. Fußweg'; },
+        cWalkTo: function (n, stop) { return n + ' Min. Fußweg bis ' + stop; },
+        cWalkDist: function (d) { return d + ' Fußweg'; },
+        cOtherWays: 'Andere Wege', cModeTransit: 'Bahn/Bus', cModeWalking: 'Zu Fuß', cModeCycling: 'Rad', cModeDriving: 'Auto',
         route_walking: 'Zu Fuß', route_cycling: 'Mit dem Rad', route_driving: 'Mit dem Auto',
         cTrafficUnit: 'Verkehr', cTrafficClear: 'Verkehr frei', cTrafficSlow: 'Stockender Verkehr', cTrafficHeavy: 'Starker Verkehr',
         cFree: 'frei', cAirGood: 'Gute Luft', cAirModerate: 'Mäßige Luft', cAirPoor: 'Schlechte Luft',
@@ -362,6 +380,186 @@ const speakerBtn  = document.getElementById('dashbotSpeakerBtn');
         el.addEventListener(t, function (e) { e.stopPropagation(); });
     });
 });
+
+// ---- Animated avatar in speaking mode (Lottie) ----
+// Six vector clips in static/avatar/, played by the vendored lottie-web light
+// build (SVG renderer, no expression engine), fetched the first time speaking
+// mode opens. Every clip starts and ends on the same neutral pose, so any clip
+// can take over at its frame 0. Listening is split in three: frames 0-55 raise
+// the hand to the ear, listening-static (identical to frame 55) holds it while
+// the user talks, and frames 55-85 lower it back to neutral. Other state
+// changes crossfade. The static PNG stays until every clip has loaded, and for
+// good under reduced motion or when anything fails to load.
+const avatarAnim = (function () {
+    const host = speakStage ? speakStage.querySelector('.dashbot-voice-avatar') : null;
+    const NAMES = ['breathing', 'listening', 'listening-static', 'thinking', 'speaking', 'waving'];
+    const LOOP_FOR = { idle: 'breathing', thinking: 'thinking', speaking: 'speaking' };
+    const LISTEN_HOLD = 55, LISTEN_NEUTRAL = 85;   // frames in listening.json
+    let clips = null;              // name -> {anim, el, onDone}, once every clip has loaded
+    let created = [];
+    let loading = false, failed = false, isOpen = false, greeted = false;
+    let target = 'idle';           // speaking-mode state to show
+    let shown = null;              // name of the visible clip
+    let phase = null;              // loop | greet | intro | hold | outro
+    let ticket = 0;                // bumped on every play; stale 'complete' events are ignored
+
+    function loadRuntime() {
+        return new Promise(function (resolve, reject) {
+            if (window.lottie) { resolve(window.lottie); return; }
+            const s = document.createElement('script');
+            s.src = DASHBOT_BASE_URL + '/static/vendor/lottie_light-5.13.0.min.js';
+            s.onload = function () {
+                if (window.lottie) resolve(window.lottie);
+                else reject(new Error('lottie runtime did not register'));
+            };
+            s.onerror = function () { reject(new Error('lottie runtime failed to load')); };
+            document.head.appendChild(s);
+        });
+    }
+
+    function loadClip(lottie, name) {
+        return new Promise(function (resolve, reject) {
+            const el = document.createElement('div');
+            el.className = 'db-lottie';
+            host.appendChild(el);
+            const clip = { el: el, onDone: null, anim: lottie.loadAnimation({
+                container: el, renderer: 'svg', loop: false, autoplay: false,
+                path: DASHBOT_BASE_URL + '/static/avatar/' + name + '.json',
+            }) };
+            created.push(clip);
+            clip.anim.addEventListener('complete', function () {
+                const done = clip.onDone;
+                clip.onDone = null;
+                if (done) done();
+            });
+            clip.anim.addEventListener('DOMLoaded', function () { resolve(clip); });
+            clip.anim.addEventListener('data_failed', function () { reject(new Error(name + '.json failed to load')); });
+            clip.anim.addEventListener('error', function () { reject(new Error(name + '.json could not be played')); });
+        });
+    }
+
+    function load() {
+        if (clips || loading || failed || !host || reducedMotion()) return;
+        loading = true;
+        loadRuntime().then(function (lottie) {
+            return Promise.all(NAMES.map(function (n) { return loadClip(lottie, n); }));
+        }).then(function (list) {
+            clips = {};
+            NAMES.forEach(function (n, i) { clips[n] = list[i]; });
+            loading = false;
+            host.classList.add('db-lottie-on');
+            if (isOpen) start();
+        }).catch(function (err) {
+            loading = false;
+            failed = true;
+            created.forEach(function (c) { try { c.anim.destroy(); } catch (e) {} c.el.remove(); });
+            created = [];
+            console.warn('Dashbot: avatar animation unavailable, keeping the static image.', err);
+        });
+    }
+
+    // Make a clip the visible one: crossfade from the previous clip, or cut
+    // instantly when both show the same frame (the seams are pixel-identical).
+    function show(name, fade) {
+        const next = clips[name];
+        if (shown === name) return next;
+        const prev = shown ? clips[shown] : null;
+        const els = prev ? [next.el, prev.el] : [next.el];
+        if (!fade) {
+            els.forEach(function (el) { el.classList.add('db-lottie-cut'); });
+            requestAnimationFrame(function () { requestAnimationFrame(function () {
+                els.forEach(function (el) { el.classList.remove('db-lottie-cut'); });
+            }); });
+        }
+        next.el.classList.add('on');
+        if (prev) {
+            prev.el.classList.remove('on');
+            prev.onDone = null;
+            prev.anim.pause();
+        }
+        shown = name;
+        return next;
+    }
+
+    function loopClip(name, fade) {
+        const c = show(name, fade);
+        ticket++;
+        c.onDone = null;
+        phase = 'loop';
+        c.anim.resetSegments(true);
+        c.anim.loop = true;
+        c.anim.goToAndPlay(0, true);
+    }
+
+    // Play frames [from, to) once (the whole clip when to is null), then call then().
+    function playOnce(name, from, to, fade, then) {
+        const c = show(name, fade);
+        const mine = ++ticket;
+        c.anim.loop = false;
+        c.onDone = function () { if (mine === ticket) then(); };
+        if (to == null) { c.anim.resetSegments(true); c.anim.goToAndPlay(0, true); }
+        else c.anim.playSegments([from, to], true);
+    }
+
+    // Bring the visible clip in line with the target state.
+    function apply(fade) {
+        if (!clips || !isOpen) return;
+        if (target === 'listening') {
+            if (phase === 'intro' || phase === 'hold') return;
+            phase = 'intro';
+            playOnce('listening', 0, LISTEN_HOLD, fade, function () {
+                show('listening-static', false);
+                clips['listening-static'].anim.goToAndStop(0, true);
+                phase = 'hold';
+                host.classList.add('db-lottie-hold');
+            });
+            return;
+        }
+        host.classList.remove('db-lottie-hold');
+        if (phase === 'hold') {                                   // lower the hand first
+            phase = 'outro';
+            playOnce('listening', LISTEN_HOLD, LISTEN_NEUTRAL, false, function () { phase = null; apply(false); });
+            return;
+        }
+        if (phase === 'outro' && target !== 'speaking') return;  // the hand is on its way down
+        if (phase === 'greet' && target === 'idle') return;      // let the wave finish
+        const name = LOOP_FOR[target] || 'breathing';
+        if (shown === name && phase === 'loop') return;
+        loopClip(name, fade);
+    }
+
+    // First frame after loading or reopening: wave once per page, then the state's clip.
+    function start() {
+        phase = null;
+        if (!greeted && target === 'idle') {
+            greeted = true;
+            phase = 'greet';
+            playOnce('waving', 0, null, false, function () { phase = null; apply(false); });
+            return;
+        }
+        greeted = true;
+        apply(false);
+    }
+
+    return {
+        open: function () {
+            isOpen = true;
+            if (clips) start(); else load();
+        },
+        close: function () {
+            isOpen = false;
+            ticket++;
+            phase = null;
+            if (clips && shown) { clips[shown].onDone = null; clips[shown].anim.pause(); }
+            if (host) host.classList.remove('db-lottie-hold');
+        },
+        setState: function (st) {
+            if (st === target) return;
+            target = st;
+            apply(true);
+        },
+    };
+})();
 
 // Quick-action buttons (the data-q ones send a canned question; the location
 // one shares position). Re-bound after a chat reset, which restores this HTML.
@@ -883,18 +1081,65 @@ function renderTransitCard(card) {
 
     // Metric strip
     const metrics = [];
-    metrics.push('<span class="db-metric"><span class="db-metric-val">' + (card.total_stops || 0) + '</span><span class="db-metric-unit">' + t('cStops') + '</span></span>');
+    // Real departure times (timetable + live delays) when the departures
+    // provider answered; they replace the estimate. The provider's usage policy
+    // requires the visible source link.
+    const dep = card.departures;
+    let depRow = '';
+    if (dep && dep.next && dep.next.length) {
+        const first = dep.next[0];
+        const chips = [];
+        // A time on another day ("tomorrow 04:17") is shown with its day and
+        // without "in N min"; so is anything two hours or more away.
+        const dayOf = function (d) { return d ? dbEscape(d === 'tomorrow' ? t('cTomorrow') : d) + ' ' : ''; };
+        const far = !!first.day || (first.in_minutes || 0) >= 120;
+        // When to set off: only worth a chip when the stop is a real walk away.
+        if (dep.leave && !far && (card.origin_walk_min || 0) >= 5) {
+            chips.push('<span class="db-live-chip">\uD83D\uDEB6 ' + t('cLeaveAt') + ' ' + dbEscape(dep.leave) + '</span>');
+        }
+        chips.push('<span class="db-live-chip db-live-ok">\uD83D\uDD52 ' + dbEscape(dep.line || '') + ' ' + dayOf(first.day) + dbEscape(first.time) +
+            (far ? '' : ' \u00B7 ' + t('cInMin')(first.in_minutes || 0)) + (first.delay_minutes > 0 ? ' (+' + first.delay_minutes + ')' : '') + '</span>');
+        if (dep.next[1]) chips.push('<span class="db-live-chip">' + t('cThen') + ' ' + dayOf(dep.next[1].day) + dbEscape(dep.next[1].time) + '</span>');
+        if (dep.arrive) chips.push('<span class="db-live-chip">' + t('cArriveAt') + ' ' + dayOf(dep.arrive_day) + dbEscape(dep.arrive) + '</span>');
+        if (dep.source && dep.source_url) {
+            chips.push('<span class="db-live-chip">' + t('cTimesBy') + ' <a href="' + dbEscape(dep.source_url) +
+                '" target="_blank" rel="noopener noreferrer" style="color:inherit">' + dbEscape(dep.source) + '</a></span>');
+        }
+        depRow = '<div class="db-live-row">' + chips.join('') + '</div>';
+    } else if (dep && dep.none_within_minutes) {
+        depRow = '<div class="db-live-row"><span class="db-live-chip db-live-warn">' + dbEscape(dep.line || '') + ': ' +
+            t('cNoDeparture')(dep.none_within_minutes) + '</span></div>';
+    }
+    if (dep && dep.not_confirmed) {
+        depRow += '<div class="db-live-row"><span class="db-live-chip db-live-warn">' + dbEscape(dep.not_confirmed) + ': ' +
+            t('cNotConfirmed') + '</span></div>';
+    }
+    if (dep && dep.no_connection && dep.no_connection.minutes) {
+        depRow += '<div class="db-live-row"><span class="db-live-chip db-live-warn">' + dbEscape(dep.no_connection.line || '') + ': ' +
+            t('cNoDeparture')(dep.no_connection.minutes) + '</span></div>';
+    }
+    if (dep && dep.minutes_from_now && dep.minutes_from_now < 180) {
+        metrics.push('<span class="db-metric"><span class="db-metric-val">' + dep.minutes_from_now + ' min</span><span class="db-metric-unit">' + t('cInclWait') + '</span></span>');
+    } else if (card.est_minutes) {
+        metrics.push('<span class="db-metric"><span class="db-metric-val">~' + card.est_minutes + ' min</span><span class="db-metric-unit">' + t('cEstimate') + '</span></span>');
+    }
+    // The strip says only how long and how many changes: the stops are in the
+    // timeline below, and so are the walks at both ends.
     if (transfers > 0) {
         metrics.push('<span class="db-metric db-metric-warn"><span class="db-metric-val">' + transfers + '</span><span class="db-metric-unit">' + (transfers > 1 ? t('cTransfers') : t('cTransfer')) + '</span></span>');
     } else {
         metrics.push('<span class="db-metric db-metric-ok"><span class="db-metric-val">' + t('cDirect') + '</span></span>');
     }
-    if (card.origin_walk_m) {
-        metrics.push('<span class="db-metric"><span class="db-metric-val">' + dbFmtDist(card.origin_walk_m) + '</span><span class="db-metric-unit">' + t('cWalkStart') + '</span></span>');
-    }
-    if (card.destination_walk_m) {
-        metrics.push('<span class="db-metric"><span class="db-metric-val">' + dbFmtDist(card.destination_walk_m) + '</span><span class="db-metric-unit">' + t('cWalkEnd') + '</span></span>');
-    }
+    // The walk to the first stop and from the last one, as the timeline words
+    // it: minutes when the route knows them (planned by the timetable), metres
+    // otherwise; nothing for a stop that is right there.
+    const walkBit = function (min, m) {
+        const txt = (min != null) ? (min >= 2 ? t('cWalkMin')(min) : '')
+                                  : (m >= 100 ? t('cWalkDist')(dbFmtDist(m)) : '');
+        return txt ? '<span style="text-transform:none;letter-spacing:0">🚶 ' + dbEscape(txt) + '</span>' : '';
+    };
+    const walkStart = walkBit(card.origin_walk_min, card.origin_walk_m || 0);
+    const walkEnd = walkBit(card.destination_walk_min, card.destination_walk_m || 0);
 
     // Timeline
     const rows = [];
@@ -905,7 +1150,7 @@ function renderTransitCard(card) {
             '<div class="db-tl-marker"><div class="db-tl-dot"></div></div>' +
             '<div class="db-tl-body">' +
                 '<div class="db-tl-name">' + dbEscape(originName) + '</div>' +
-                '<div class="db-tl-sub">' + t('cStart') + '</div>' +
+                '<div class="db-tl-sub">' + (walkStart ? walkStart + ' \u00B7 ' : '') + t('cStart') + (segments[0] && segments[0].depart ? ' \u00B7 ' + dbEscape(segments[0].depart) : '') + '</div>' +
             '</div>' +
         '</div>'
     );
@@ -926,7 +1171,7 @@ function renderTransitCard(card) {
                 '<div class="db-tl-marker"><div class="db-tl-connector"></div></div>' +
                 '<div class="db-tl-body">' +
                     '<span class="' + badgeClass + '">' + icon + ' ' + dbEscape(s.line || '') + '</span>' +
-                    (s.direction ? '<div class="db-tl-dir"><span class="db-tl-dir-arrow">\u2192</span>' + dbEscape(s.direction) + (s.num_stops ? ' \u00B7 ' + t('cRide')(s.num_stops) : '') + (s.ride_minutes ? ' \u00B7 ~' + s.ride_minutes + ' min' : '') + '</div>' : '') +
+                    (s.direction ? '<div class="db-tl-dir"><span class="db-tl-dir-arrow">\u2192</span>' + dbEscape(s.direction) + (s.num_stops ? ' \u00B7 ' + t('cRide')(s.num_stops) : '') + (s.ride_minutes ? ' \u00B7 ' + (s.depart ? '' : '~') + s.ride_minutes + ' min' : '') + '</div>' : '') +
                     stopsList +
                 '</div>' +
             '</div>'
@@ -934,12 +1179,24 @@ function renderTransitCard(card) {
 
         // Transfer marker between segments (intermediate stop is also the next from)
         if (i < segments.length - 1) {
+            // With real times: when this ride arrives and the next one leaves;
+            // and the walk, when the next one leaves from another stop.
+            const next = segments[i + 1];
+            const walk = s.then_walk && s.then_walk.to ? s.then_walk : null;
+            const times = s.arrive
+                ? ' \u00B7 ' + dbEscape(s.arrive) + (!walk && next.depart ? ' \u2192 ' + dbEscape(next.depart) : '')
+                : '';
+            const walkLine = walk
+                ? '<div class="db-tl-sub" style="text-transform:none;letter-spacing:0">\uD83D\uDEB6 ' + dbEscape(t('cWalkTo')(walk.minutes || 1, walk.to)) +
+                  (next.depart ? ' \u00B7 ' + dbEscape(next.depart) : '') + '</div>'
+                : '';
             rows.push(
                 '<div class="db-tl-item db-tl-transfer">' +
                     '<div class="db-tl-marker"><div class="db-tl-dot"></div></div>' +
                     '<div class="db-tl-body">' +
                         '<div class="db-tl-name">' + dbEscape(s.to || '') + '</div>' +
-                        '<div class="db-tl-sub">' + t('cTransferAt') + '</div>' +
+                        '<div class="db-tl-sub">' + t('cTransferAt') + times + '</div>' +
+                        walkLine +
                     '</div>' +
                 '</div>'
             );
@@ -953,7 +1210,10 @@ function renderTransitCard(card) {
             '<div class="db-tl-marker"><div class="db-tl-dot db-tl-dot-end"></div></div>' +
             '<div class="db-tl-body">' +
                 '<div class="db-tl-name">' + dbEscape(destName) + '</div>' +
-                '<div class="db-tl-sub">' + t('cArrive') + '</div>' +
+                '<div class="db-tl-sub">' + t('cArrive') +
+                    (segments.length && segments[segments.length - 1].arrive ? ' \u00B7 ' + dbEscape(segments[segments.length - 1].arrive) : '') +
+                    (walkEnd ? ' \u00B7 ' + walkEnd : '') +
+                '</div>' +
             '</div>' +
         '</div>'
     );
@@ -966,6 +1226,7 @@ function renderTransitCard(card) {
             '</div>' +
         '</div>' +
         '<div class="db-metrics">' + metrics.join('') + '</div>' +
+        depRow +
         '<div class="db-timeline">' + rows.join('') + '</div>' +
     '</div>';
 }
@@ -991,28 +1252,41 @@ function renderRouteCard(card) {
 
     // ---- Live real-time chips: driving \u2192 traffic + parking;
     //      walking/cycling \u2192 air quality + weather ----
+    // A reading gets a chip ONLY when it is worth acting on right now (rain,
+    // cold, bad air, a slow stretch, a full garage) \u2014 the same rule the answer
+    // text follows. `card.notable` names those kinds (mcp_servers/_conditions.py);
+    // a normal reading (good air, free parking, an in-between day) shows nothing.
+    // `card.aside` names the softer kinds (cool; dry and mild): a plain chip.
     var live = [];
+    var notable = card.notable || [];
+    var has = function (kind) { return notable.indexOf(kind) !== -1; };
 
-    if (card.congestion) {
-        var cMap = { clear: [t('cTrafficClear'), 'db-live-ok'], moderate: [t('cTrafficSlow'), 'db-live-warn'], heavy: [t('cTrafficHeavy'), 'db-live-bad'] };
-        var c = cMap[card.congestion] || [card.congestion, ''];
-        live.push('<span class="db-live-chip ' + c[1] + '">\uD83D\uDEA6 ' + c[0] + '</span>');
+    if (has('traffic')) {
+        // A slow stretch ON this route. The card's own band is measured over
+        // the wider area and may say "clear"; a slow stretch is never shown so.
+        var heavy = card.congestion === 'heavy';
+        live.push('<span class="db-live-chip ' + (heavy ? 'db-live-bad' : 'db-live-warn') + '">\uD83D\uDEA6 ' +
+            (heavy ? t('cTrafficHeavy') : t('cTrafficSlow')) + '</span>');
     }
-    if (card.parking && card.parking.free != null) {
+    if (card.parking && card.parking.free != null && has('parking')) {
         var pTxt = '\uD83C\uDD7F\uFE0F ' + card.parking.free + ' ' + t('cFree');
         if (card.parking.distance_m != null) pTxt += ' \u00B7 ' + dbFmtDist(card.parking.distance_m);
-        live.push('<span class="db-live-chip">' + dbEscape(pTxt) + '</span>');
+        live.push('<span class="db-live-chip db-live-warn">' + dbEscape(pTxt) + '</span>');
     }
-    if (card.air && card.air.level) {
+    if (card.air && card.air.level && has('air')) {
         var aMap = { good: [t('cAirGood'), 'db-live-ok'], moderate: [t('cAirModerate'), 'db-live-warn'], poor: [t('cAirPoor'), 'db-live-bad'] };
         var a = aMap[card.air.level] || [card.air.level, ''];
         live.push('<span class="db-live-chip ' + a[1] + '"><span class="db-dot"></span>' + a[0] + '</span>');
     }
-    if (card.weather && (card.weather.condition || card.weather.temp_c != null)) {
-        var wMap = { rain: '\uD83C\uDF27\uFE0F', windy: '\uD83D\uDCA8', clear: '\u2600\uFE0F' };
-        var wTxt = (wMap[card.weather.condition] || '\u26C5');
+    var wetNow = has('rain') || has('wet'), coldNow = has('freezing') || has('cold');
+    if (card.weather && (wetNow || coldNow || has('heat') || has('wind'))) {
+        var wTxt = wetNow ? '\uD83C\uDF27\uFE0F' : coldNow ? '\u2744\uFE0F' : has('heat') ? '\u2600\uFE0F' : '\uD83D\uDCA8';
         if (card.weather.temp_c != null) wTxt += ' ' + Math.round(card.weather.temp_c) + '\u00B0C';
-        live.push('<span class="db-live-chip">' + wTxt + '</span>');
+        live.push('<span class="db-live-chip db-live-warn">' + wTxt + '</span>');
+    } else if (card.weather && card.weather.temp_c != null && (card.aside || []).length) {
+        // Cool, or dry and mild: no warning, but the answer may use it as its
+        // reason when it weighs the ways, so the card shows the reading, plainly.
+        live.push('<span class="db-live-chip">\uD83C\uDF21\uFE0F ' + Math.round(card.weather.temp_c) + '\u00B0C</span>');
     }
 
     var liveRow = live.length ? '<div class="db-live-row">' + live.join('') + '</div>' : '';
@@ -1063,10 +1337,6 @@ function reducedMotion() {
     try { return !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches); }
     catch (e) { return false; }
 }
-    // Estimated trip time (from stop distances, no timetable; excludes the wait).
-    if (card.est_minutes) {
-        metrics.push('<span class="db-metric"><span class="db-metric-val">~' + card.est_minutes + ' min</span><span class="db-metric-unit">' + t('cEstimate') + '</span></span>');
-    }
 
 function cancelRouteAnim() {
     if (routeAnim != null) { try { cancelAnimationFrame(routeAnim); } catch (e) {} routeAnim = null; }
@@ -1540,6 +1810,178 @@ function renderCard(container, card) {
         }
         requestAnimationFrame(function() { el.classList.add('db-card-shown'); });
     }
+    return el;
+}
+
+// ---- One open card per route answer ----
+// A "how do I get there" answer brings a card for every way (tram/bus, walk,
+// bike, car). The text recommends ONE; only that way's card is shown open, the
+// others fold into one row of buttons ("Walk · 24 min") that open on a tap.
+// Five stacked cards were more than two screens of scrolling on a phone.
+
+function dbModeKey(card) {
+    if (!card) return null;
+    if (card.type === 'transit_route') return 'transit';
+    return card.type === 'route' ? (card.mode || null) : null;
+}
+
+// Words that name a way of travelling, matched on text with ä/ö/ü/ß spelled
+// out (JavaScript's \b does not know umlauts).
+const DB_MODE_WORDS = {
+    transit: /\b(trams?|bus|buses|busse|strassenbahn(en)?|s-bahn|bahn|public transport|oepnv|linie)\b/g,
+    walking: /\b(walk|walks|walking|on foot|zu fuss|fussweg|laufen|laeufst|gehen|gehst|spazier\w*)\b/g,
+    cycling: /\b(bike|bikes|biking|bicycle|cycle|cycling|fahrrad|rad|radeln|radfahren)\b/g,
+    driving: /\b(car|drive|driving|auto|pkw)\b/g
+};
+const DB_RECOMMEND = /\b(best|better|quickest|quicker|fastest|faster|easiest|easier|recommend|am besten|am schnellsten|am einfachsten|besser|schneller|einfacher|empfehle|empfehlen)\b/g;
+// "walking isn't the best idea" names the way it does NOT recommend.
+const DB_NEGATED = /(\b(not|no|never|too far|kein|keine|keinen|nicht|zu weit)\b|n't\b)/;
+const DB_OFFER = /\b(if you (want|like|prefer)|if you'd (like|rather|prefer)|want me to|shall i|should i|i can also|i could also|would you like|let me know|wenn du (moechtest|willst|magst)|falls du|soll ich|ich kann (dir )?auch|moechtest du|willst du)\b/;
+
+function dbSpans(re, s) {
+    const out = [];
+    let m;
+    re.lastIndex = 0;
+    while ((m = re.exec(s)) !== null) {
+        out.push([m.index, m.index + m[0].length]);
+        if (m[0].length === 0) re.lastIndex++;
+    }
+    return out;
+}
+
+// Which way does the answer recommend? `modes`: the ways that have a card.
+// null = cannot tell (then every card stays open, as before).
+function dbPrimaryMode(text, modes) {
+    const present = (modes || []).filter(function (m) { return DB_MODE_WORDS[m]; });
+    if (!present.length) return null;
+    const norm = String(text || '').toLowerCase().replace(/[*_`]/g, '').replace(/’/g, "'")
+        .replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss');
+    // The answer describes one way and may close by offering the others
+    // ("want the bike option too?", "if you like, I can also check the car"):
+    // questions and offers say nothing about which way it recommends.
+    const sentences = (norm.match(/[^.!?\n]+[.!?]*/g) || []).filter(function (s) {
+        return !/\?\s*$/.test(s) && !DB_OFFER.test(s);
+    });
+    // 1. A clause that says which is best: the way named nearest to that word.
+    //    ("The next tram isn't for 25 minutes, so walking is the better choice":
+    //    the part after "so" decides, the negated part before it does not.)
+    const clauses = [];
+    sentences.forEach(function (s) {
+        s.split(/;|\s[—–-]\s|:\s|,\s(?:so|but|deshalb|daher|aber|also)\s/).forEach(function (c) { clauses.push(c); });
+    });
+    for (let i = 0; i < clauses.length; i++) {
+        const clause = clauses[i];
+        const recs = dbSpans(DB_RECOMMEND, clause);
+        if (!recs.length || DB_NEGATED.test(clause)) continue;
+        let best = null, gap = Infinity;
+        present.forEach(function (mode) {
+            dbSpans(DB_MODE_WORDS[mode], clause).forEach(function (w) {
+                recs.forEach(function (r) {
+                    const d = w[0] >= r[1] ? w[0] - r[1] : (r[0] >= w[1] ? r[0] - w[1] : 0);
+                    if (d < gap) { gap = d; best = mode; }
+                });
+            });
+        });
+        if (best) return best;
+    }
+    const body = sentences.join(' ');
+    // 2. A tram/bus description always walks to a stop, while a walking,
+    //    cycling or driving description never rides: a line or a tram named in
+    //    the answer itself means the answer is the tram/bus one.
+    if (present.indexOf('transit') !== -1 && dbSpans(DB_MODE_WORDS.transit, body).length) return 'transit';
+    // 3. Otherwise the way named first.
+    let first = null, at = Infinity;
+    present.forEach(function (mode) {
+        const spans = dbSpans(DB_MODE_WORDS[mode], body);
+        if (spans.length && spans[0][0] < at) { at = spans[0][0]; first = mode; }
+    });
+    return first;
+}
+
+// "🚶 Walk · 24 min" — what a folded way's button says.
+function dbModeChipText(card) {
+    if (card.type === 'transit_route') {
+        const dep = card.departures;
+        const firstLine = ((card.segments || [])[0] || {}).line || '';
+        const mins = (dep && dep.minutes_from_now && dep.minutes_from_now < 180) ? dep.minutes_from_now + ' min'
+                   : (card.est_minutes ? '~' + card.est_minutes + ' min' : '');
+        return (/bus/i.test(firstLine) ? '🚌 ' : '🚋 ') + t('cModeTransit') + (mins ? ' · ' + mins : '');
+    }
+    const icons = { walking: '🚶', cycling: '🚴', driving: '🚗' };
+    const labels = { walking: t('cModeWalking'), cycling: t('cModeCycling'), driving: t('cModeDriving') };
+    return (icons[card.mode] || '🗺️') + ' ' + (labels[card.mode] || card.mode || '') +
+        (card.duration_s != null ? ' · ' + dbFmtDur(card.duration_s) : '');
+}
+
+// The folded ways: one row of buttons; a tap opens that way's card under the
+// row (and puts a road route on the map), a second tap closes it again.
+function renderOtherWays(container, cards) {
+    if (!container || !cards.length) return;
+    const row = document.createElement('div');
+    row.className = 'db-alt-row';
+    const label = document.createElement('span');
+    label.className = 'db-alt-label';
+    label.textContent = t('cOtherWays');
+    row.appendChild(label);
+    const slot = document.createElement('div');
+    slot.className = 'db-alt-slot';
+    let openBtn = null;
+    cards.forEach(function (card) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'db-alt-chip' + ((card.notable || []).length ? ' db-alt-warn' : '');
+        b.setAttribute('aria-expanded', 'false');
+        b.textContent = dbModeChipText(card);
+        b.addEventListener('click', function () {
+            const wasOpen = (openBtn === b);
+            slot.innerHTML = '';
+            if (openBtn) {
+                openBtn.classList.remove('db-alt-on');
+                openBtn.setAttribute('aria-expanded', 'false');
+                openBtn = null;
+            }
+            if (wasOpen) return;
+            const el = renderCard(slot, card);
+            if (!el) return;
+            openBtn = b;
+            b.classList.add('db-alt-on');
+            b.setAttribute('aria-expanded', 'true');
+            if (el.hasAttribute('data-mode')) selectRoute(el, card);
+            try { el.scrollIntoView({ block: 'nearest', behavior: reducedMotion() ? 'auto' : 'smooth' }); } catch (e) {}
+        });
+        row.appendChild(b);
+    });
+    container.appendChild(row);
+    container.appendChild(slot);
+}
+
+// All cards of one finished answer. `text` is the answer (it decides which
+// way's card is the open one).
+function renderCards(container, cards, text) {
+    if (!container) return;
+    const list = (cards || []).filter(function (c) { return c && c.type; });
+    const ways = list.filter(function (c) { return dbModeKey(c); });
+    let primary = null;
+    if (ways.length > 1) {
+        const key = dbPrimaryMode(text, ways.map(dbModeKey));
+        primary = ways.filter(function (c) { return dbModeKey(c) === key; })[0] || null;
+    }
+    if (primary) {
+        const el = renderCard(container, primary);
+        // A road route the answer picked is the one line the map shows.
+        if (el && el.hasAttribute('data-mode') && currentRouteMode !== primary.mode) selectRoute(el, primary);
+        renderOtherWays(container, ways.filter(function (c) { return c !== primary; }));
+    } else {
+        ways.forEach(function (c) { renderCard(container, c); });
+    }
+    list.forEach(function (c) {
+        if (dbModeKey(c)) return;
+        // Under a route, other places (the destination's runners-up) stay pins
+        // on the host map only: as cards they named a place the route does not
+        // go to, and the route cards already say where it ends.
+        if (ways.length && c.type === 'place') { drawOnMap(c); return; }
+        renderCard(container, c);
+    });
 }
 
 // ---- Follow-up suggestion chips (rendered below a finished answer) ----
@@ -1547,7 +1989,9 @@ function buildSuggestions(cards) {
     var types = {};
     (cards || []).forEach(function (c) { if (c && c.type) types[c.type] = true; });
     var s = [];
-    if (types.place) {
+    // Place follow-ups ("Directions to…", "Around…") only for an answer ABOUT
+    // places: under a route they offered directions to where it already goes.
+    if (types.place && !types.route && !types.transit_route) {
         // `kind`: re-labelled with, and sent for, the message's target place.
         s.push({ icon: '🧭', label: t('sDirections'), q: t('sDirectionsQ'), kind: 'directions' });
         s.push({ icon: '📍', label: t('sNearby'), q: t('sNearbyQ'), kind: 'nearby' });
@@ -1926,6 +2370,7 @@ function refreshSpeakUI() {
                     thinking: t('speakThinking'), speaking: t('pttInterrupt') };
     if (speakHint) speakHint.textContent = hints[st];
     if (speakStage) speakStage.setAttribute('aria-label', hints[st]);
+    avatarAnim.setState(st);
 }
 
 function enterSpeakMode() {
@@ -1937,6 +2382,7 @@ function enterSpeakMode() {
     panel.classList.add('open', 'speak-hidden');   // slide the chat away, keep it warm
     speakModeEl.classList.add('open');
     input.blur();
+    avatarAnim.open();
     refreshSpeakUI();
     try { speakStage.focus({ preventScroll: true }); } catch (e) {}
 }
@@ -1946,6 +2392,7 @@ function exitSpeakMode(focusInput) {
     pttCancel();
     speech.stopAll();
     speakMode = false;
+    avatarAnim.close();
     speakModeEl.classList.remove('open');
     panel.classList.remove('speak-hidden');   // chat slides back in, transcript intact
     refreshSpeakUI();
@@ -2440,9 +2887,7 @@ async function sendMessage() {
         }
 
         function flushCards() {
-            for (var i = 0; i < pendingCards.length; i++) {
-                renderCard(cardsContainer, pendingCards[i]);
-            }
+            renderCards(cardsContainer, pendingCards.slice(), fullText);
             pendingCards.length = 0;
         }
 

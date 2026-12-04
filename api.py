@@ -655,24 +655,65 @@ def _coerce_output_str(output):
     return str(content)
 
 
+def _card_departures(dep):
+    """The real departure times of a transit route, as the card shows them
+    (None when the route carries none). `source_url` is the attribution link
+    the departures provider requires wherever its times are displayed."""
+    if not isinstance(dep, dict) or not isinstance(dep.get("next"), list):
+        return None
+    journey = dep.get("journey") if isinstance(dep.get("journey"), dict) else {}
+    url = dep.get("source_url")
+    return {
+        "line": dep.get("line"),
+        "stop": dep.get("stop"),
+        "next": [{"time": n.get("time"), "in_minutes": n.get("in_minutes"),
+                  "delay_minutes": n.get("delay_minutes"), "day": n.get("day")}
+                 for n in dep["next"][:3] if isinstance(n, dict) and n.get("time")],
+        "every_minutes": dep.get("every_minutes"),
+        # When to set off (only a route planned by the timetable knows the walk to the stop).
+        "leave": journey.get("leave"),
+        "arrive": journey.get("arrive"),
+        "arrive_day": journey.get("arrive_day"),
+        "minutes_from_now": journey.get("minutes_from_now"),
+        "none_within_minutes": dep.get("no_departure_within_minutes"),
+        "not_confirmed": (dep["not_confirmed"].get("line") if isinstance(dep.get("not_confirmed"), dict) else None),
+        "no_connection": ({"line": dep["no_connection"].get("line"), "minutes": dep["no_connection"].get("within_minutes")}
+                          if isinstance(dep.get("no_connection"), dict) else None),
+        "source": dep.get("source"),
+        "source_url": url if isinstance(url, str) and url.startswith("https://") else None,
+    }
+
+
 def _card_transit_route(data):
     if not isinstance(data, dict) or "segments" not in data:
         return None
     origin = data.get("origin") or {}
     dest = data.get("destination") or {}
+
+    def walk_change(s):
+        """{"to", "minutes"} for a change that needs a walk to another stop."""
+        w = s.get("then_walk")
+        if not isinstance(w, dict) or not w.get("to"):
+            return None
+        return {"to": w.get("to"), "minutes": w.get("minutes")}
+
     return {
         "type": "transit_route",
         "origin": origin.get("search_term") or origin.get("stop"),
         "origin_stop": origin.get("stop"),
         "origin_walk_m": int(origin.get("walk_meters") or 0),
+        "origin_walk_min": origin.get("walk_minutes"),
         "destination": dest.get("search_term") or dest.get("stop"),
         "destination_stop": dest.get("stop"),
         "destination_walk_m": int(dest.get("walk_meters") or 0),
+        "destination_walk_min": dest.get("walk_minutes"),
         "total_stops": data.get("total_stops"),
         "total_transfers": data.get("total_transfers") or 0,
         "transfer_points": data.get("transfer_points") or [],
         # Estimated trip time in minutes (from stop distances, no timetable).
         "est_minutes": (data.get("estimated_minutes") or {}).get("total"),
+        # Real departures and arrival when the departures provider answered.
+        "departures": _card_departures(data.get("departures")),
         "segments": [
             {
                 "line": s.get("line"),
@@ -681,6 +722,11 @@ def _card_transit_route(data):
                 "to": s.get("to"),
                 "num_stops": s.get("num_stops"),
                 "ride_minutes": s.get("ride_minutes"),
+                # Real times of this ride and a walk to the next boarding stop:
+                # present only on a route planned by the live timetable.
+                "depart": s.get("depart"),
+                "arrive": s.get("arrive"),
+                "then_walk": walk_change(s),
                 "stops": s.get("stops") or [],
             }
             for s in (data.get("segments") or [])
@@ -710,6 +756,14 @@ def _card_route(data, mode, endpoints=None):
     def _num(x):
         return x if isinstance(x, (int, float)) else None
 
+    def _kinds(packed, entries):
+        # The kinds travel in `_map`: the agent is shown a mode's conditions
+        # only when that mode can be part of its answer, the card always.
+        if isinstance(packed, list):
+            return sorted({k for k in packed if isinstance(k, str)})
+        return sorted({c["kind"] for c in (entries or [])
+                       if isinstance(c, dict) and isinstance(c.get("kind"), str)})
+
     distance = _num(data.get("distance_meters")) or _num(data.get("distance_m"))
     duration = _num(data.get("duration_seconds")) or _num(data.get("duration_s"))
     if distance is None and duration is None:
@@ -723,6 +777,14 @@ def _card_route(data, mode, endpoints=None):
         "traffic_delay_s": data.get("traffic_delay_seconds"),
         "congestion": traffic.get("congestion"),
         "directions": (data.get("directions") or data.get("instructions") or [])[:8],
+        # Which of the live readings below are worth acting on right now — the
+        # kinds of the route's conditions (rain, cold, air, traffic,
+        # parking ...). The card shows a chip only for these, by the
+        # same rule the answer text follows; the rest stays data for the map.
+        "notable": _kinds(data.get("notable"), data.get("conditions")),
+        # Readings that are an argument when ways are compared, not news
+        # (`when_comparing`: cool, mild). A plain chip, never a warning.
+        "aside": _kinds(data.get("aside"), data.get("when_comparing")),
     }
     # Live per-mode readings for the card, in compact, icon-friendly form.
     # Driving → nearest live parking (congestion is already set above);
@@ -986,6 +1048,10 @@ def _extract_cards_from_tool(tool_name, raw_output):
     # Stop lookup → pin each matching stop.
     if "get_stop" in name and isinstance(data, dict):
         return _card_places_generic(data.get("stops") or [], cap=4, kind="stop")
+    # Departure board → pin the stop it is for.
+    if "get_departures" in name and isinstance(data, dict):
+        return _card_places_generic([{"name": data.get("stop"), "latitude": data.get("latitude"),
+                                      "longitude": data.get("longitude")}], cap=1, kind="stop")
     # Place lookups → map pin at the resolved coordinates.
     if "get_building" in name:
         c = _card_place(data, kind="building")

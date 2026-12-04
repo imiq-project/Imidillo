@@ -39,7 +39,10 @@ from config import (
 from mcp_servers._traffic_helpers import summarize_traffic_entity, haversine_m, street_label
 from mcp_servers._conditions import (
     PARKING_NEAR_M,
+    conditions_visible,
+    mode_arguments,
     mode_conditions,
+    normalize_mode,
     pack_ui,
     parking_brief,
     pick_parking,
@@ -418,8 +421,8 @@ def _rain_state(entity: dict) -> tuple:
 def _nearest_weather(lat: float, lon: float, radius_m: int = 6000) -> dict:
     """Nearest live FIWARE Weather station to a point (e.g. a route midpoint).
 
-    Returns ``{found, station, temperature, raining, rained_last_hour, wind,
-    condition, distance_m}``. Campus weather is ~uniform, so if no station carries
+    Returns ``{found, station, temperature, raining, rained_last_hour,
+    rain_known, wind, condition, distance_m}``. Campus weather is ~uniform, so if no station carries
     parseable coordinates we fall back to the first reporting station rather
     than returning nothing. Best-effort: failure returns ``{found: False}``.
     """
@@ -443,6 +446,9 @@ def _nearest_weather(lat: float, lon: float, radius_m: int = 6000) -> dict:
             "temperature": temp,
             "raining": raining,
             "rained_last_hour": rained_last_hour,
+            # Does this station measure rain at all? Without that, "not
+            # raining" only means "no reading" and nobody may call it dry.
+            "rain_known": any(_wx_float(e.get(k)) is not None for k in _RAIN_RATE_KEYS),
             "wind": _wx_float(e.get("windSpeed") or e.get("windspeed") or e.get("wind")),
         }
         if fallback is None:
@@ -1024,7 +1030,8 @@ def _route_geometry(mode: str, start: Coordinates, end: Coordinates):
 
 
 def _compute_routes(start: Coordinates, end: Coordinates,
-                    want: tuple = _ALL_MODES, details: tuple = ()) -> dict:
+                    want: tuple = _ALL_MODES, details: tuple = (),
+                    comparing: bool = False, asked_mode: str = "") -> dict:
     """All road modes between two points via one IMIQ ranked-routes call.
 
     Returns ``{walking, cycling, driving}`` where each mode is
@@ -1040,9 +1047,18 @@ def _compute_routes(start: Coordinates, end: Coordinates,
         (rain / cold / poor air for walking and cycling; a slow stretch ON
         the route or a full garage at the destination for driving). Absent
         when there is nothing worth saying, which is the usual case.
+      * `when_comparing` — a reading that is no news on its own but an
+        argument when the modes are weighed against each other (cool; dry
+        and mild). ONLY with `comparing=True`, i.e. when the agent says it is
+        choosing between ways: told to ignore the field on a walk the user
+        asked for, the model mentioned the temperature anyway (2026-12-03).
       * `details`    — the plain readings, ONLY for what `details` asks for
         ('weather', 'parking'): the user explicitly asked about it
-      * `_map`       — the full readings, packed for the UI route card
+      * `_map`       — the full readings, packed for the UI route card,
+        with the kinds of its conditions (`notable`, `aside`)
+
+    `asked_mode` (the mode the user named) and `comparing` decide which modes'
+    conditions the agent gets to see at all — see `conditions_visible`.
     """
     res = _imiq.ranked_routes(start, end)
     if not res.get("success"):
@@ -1100,6 +1116,13 @@ def _compute_routes(start: Coordinates, end: Coordinates,
             routes[m]["geometry"] = geom
     air = _result_by(f_air, deadline)
     weather = _result_by(f_weather, deadline)
+
+    walking_s = (routes["walking"].get("duration_seconds")
+                 if routes["walking"]["available"] else None)
+
+    def visible(mode: str) -> bool:
+        return conditions_visible(mode, asked_mode=asked_mode, comparing=comparing,
+                                  walking_s=walking_s)
     segments = _result_by(f_traffic, deadline)
     parking = _result_by(f_parking, deadline)
 
@@ -1109,20 +1132,27 @@ def _compute_routes(start: Coordinates, end: Coordinates,
             continue
         notable = mode_conditions(mode, r.get("duration_seconds"),
                                   weather=weather, air=air)
-        if notable:
-            r["conditions"] = notable
+        argument = (mode_arguments(mode, r.get("duration_seconds"), weather=weather)
+                    if comparing else [])
+        if visible(mode):
+            if notable:
+                r["conditions"] = notable
+            if argument:
+                r["when_comparing"] = argument
         brief = weather_brief(weather) if "weather" in details else None
         if brief:
             r["details"] = {"weather": brief}
-        ui = {}
+        # The card shows its chips by these kinds, also when the agent does
+        # not get to see the conditions themselves.
+        ui = {"notable": [c["kind"] for c in notable],
+              "aside": [c["kind"] for c in argument]}
         if isinstance(air, dict) and air.get("found"):
             ui["air_quality"] = {"found": True, "station": air.get("station"),
                                  "pollutants": air.get("pollutants")}
         if isinstance(weather, dict) and weather.get("found"):
             ui["weather"] = {"found": True, "condition": weather.get("condition"),
                              "temperature": weather.get("temperature")}
-        if ui:
-            r["_map"] = pack_ui(ui)
+        r["_map"] = pack_ui(ui)
 
     if want_drive:
         r = routes["driving"]
@@ -1132,11 +1162,12 @@ def _compute_routes(start: Coordinates, end: Coordinates,
             parking = {"found": False}
         notable = mode_conditions("driving", r.get("duration_seconds"),
                                   traffic=traffic, parking=parking)
-        if notable:
+        if notable and visible("driving"):
             r["conditions"] = notable
         if "parking" in details:
             r["details"] = {"parking": parking_brief(parking)}
-        ui = {"destination_parking": parking}
+        ui = {"destination_parking": parking,
+              "notable": [c["kind"] for c in notable]}
         if traffic is not None:
             ui["traffic"] = {"congestion": traffic.get("congestion")}
         r["_map"] = pack_ui(ui)
@@ -1147,7 +1178,9 @@ def _compute_routes(start: Coordinates, end: Coordinates,
 def get_all_routes(
     start_lat: float, start_lon: float,
     end_lat: float, end_lon: float,
-    details: str = ""
+    details: str = "",
+    comparing: bool = False,
+    asked_mode: str = ""
 ) -> str:
     """Calculate walking, cycling, and driving routes between two points.
 
@@ -1173,6 +1206,16 @@ def get_all_routes(
         details: leave EMPTY unless the user explicitly asks — 'parking' when
             they ask where to park, 'weather' when they ask about the weather
             for the trip, 'parking,weather' for both.
+        comparing: true ONLY when the user named NO travel mode and you are
+            choosing the best way for them (you call `find_transit_route` for
+            the same trip alongside). Walking/cycling may then carry
+            `when_comparing`: a live reading that is an argument for that
+            choice (it is cool; it is dry and mild). Leave it false when the
+            user named the mode — a walk they asked for needs no temperature.
+        asked_mode: the ONE travel mode the user NAMED: 'walking', 'cycling'
+            or 'driving' ("on foot", "by bike", "mit dem Auto"). Only that
+            mode then carries `conditions`. Leave EMPTY when they named none
+            or asked about tram/bus.
 
     Returns:
         JSON with routes for each transport mode.
@@ -1183,7 +1226,9 @@ def get_all_routes(
 
     start = Coordinates(lat=start_lat, lon=start_lon)
     end = Coordinates(lat=end_lat, lon=end_lon)
-    routes = _compute_routes(start, end, details=_parse_details(details))
+    asked = normalize_mode(asked_mode)
+    routes = _compute_routes(start, end, details=_parse_details(details),
+                             comparing=bool(comparing) and not asked, asked_mode=asked)
     return json.dumps({
         "success": True,
         "start": {"lat": start_lat, "lon": start_lon},
@@ -1205,7 +1250,9 @@ def get_routes_for_places(origin_name: str, destination_name: str,
                           near_lon: float | None = None,
                           origin_lat: float | None = None,
                           origin_lon: float | None = None,
-                          details: str = "") -> str:
+                          details: str = "",
+                          comparing: bool = False,
+                          asked_mode: str = "") -> str:
     """Single-call route planner: resolves both place names AND computes
     walking, cycling, and driving. Use this for any 'how do I get from X
     to Y' query — it replaces the resolve-resolve-route sequence with one
@@ -1237,6 +1284,16 @@ def get_routes_for_places(origin_name: str, destination_name: str,
         details: leave EMPTY unless the user explicitly asks — 'parking' when
             they ask where to park, 'weather' when they ask about the weather
             for the trip, 'parking,weather' for both.
+        comparing: true ONLY when the user named NO travel mode and you are
+            choosing the best way for them (you call `find_transit_route` for
+            the same trip alongside). Walking/cycling may then carry
+            `when_comparing`: a live reading that is an argument for that
+            choice (it is cool; it is dry and mild). Leave it false when the
+            user named the mode — a walk they asked for needs no temperature.
+        asked_mode: the ONE travel mode the user NAMED: 'walking', 'cycling'
+            or 'driving' ("on foot", "by bike", "mit dem Auto"). Only that
+            mode then carries `conditions`. Leave EMPTY when they named none
+            or asked about tram/bus.
 
     Returns:
         JSON with origin/destination resolved info plus all three modes. A
@@ -1292,7 +1349,9 @@ def get_routes_for_places(origin_name: str, destination_name: str,
     end = Coordinates(lat=d_data["lat"], lon=d_data["lon"])
 
     # 4. ONE IMIQ call returns every road mode (plus enrichments).
-    routes = _compute_routes(start, end, details=_parse_details(details))
+    asked = normalize_mode(asked_mode)
+    routes = _compute_routes(start, end, details=_parse_details(details),
+                             comparing=bool(comparing) and not asked, asked_mode=asked)
 
     def _endpoint_payload(input_str: str, resolved: dict) -> dict:
         return {
